@@ -247,9 +247,9 @@ elif page == "Trade Planner":
         s2.metric("Quantity (base units)", fmt(plan["qty"], 4))
         s3.metric("Notional", f"${plan['notional_usd']:,.2f}")
         s4.metric("Risk distance (1R)", fmt(plan["risk_distance"]))
-        st.write(f"**Suggested exits:** close {plan['take_profits'][0]['exit_pct']}% at TP1, "
-                 f"{plan['take_profits'][1]['exit_pct']}% at TP2, {plan['take_profits'][2]['exit_pct']}% at TP3"
-                 + (f" (optionally trail the last piece below the last higher low for longs / above the last lower high for shorts)." if len(plan["take_profits"])==3 else "."))
+        exits_txt = ", ".join(f"close {tp['exit_pct']}% at TP{i+1}" for i, tp in enumerate(plan["take_profits"]))
+        st.write(f"**Suggested exits:** {exits_txt}."
+                 + (f" (optionally trail the last piece below the last higher low for longs / above the last lower high for shorts)." if len(plan["take_profits"])==3 else ""))
         st.write(f"**Invalidation:** {plan['invalidation']}")
         st.write("**Plan logic:** " + "; ".join(plan["reasons"]))
 
@@ -361,7 +361,7 @@ elif page == "Trade Planner":
             fig.update_yaxes(row=2, col=1, showgrid=True, gridcolor="rgba(139,148,158,0.12)",
                              tickfont=dict(color="#8b949e"), title="Vol")
             st.plotly_chart(fig, use_container_width=True)
-            st.caption(f"Reward/Risk to TP3: **{rr_tp3}R** · "
+            st.caption(f"Reward/Risk to last target: **{rr_tp3}R** · "
                        "◆ orange = buy-side liquidity pools (above highs) · ◆ blue = sell-side pools (below lows) · "
                        "red shade = risk zone (entry→stop) · green shade = reward zone (entry→TP3). Hover any diamond/candle for details.")
         except ImportError:

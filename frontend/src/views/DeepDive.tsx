@@ -90,9 +90,9 @@ export default function DeepDive({ symbol, planSignal, trackedSymbols }: Props) 
         <Stat label="Open interest" value={fmtNum(latest.open_interest, 0)} sub={latest.oi_value_usd ? `$${fmtNum(latest.oi_value_usd / 1e6, 1)}M notional` : undefined} />
       </div>
 
-      <Panel title={`${symbol.replace("USDT", "")} perpetual — ${"15m"} candles + volume`}
+      <Panel title={`${symbol.replace("USDT", "")} perpetual — candles + volume (adjustable)`}
         right={<span className="caption">Orange/blue dots: liquidity pools (last touch)</span>}>
-        <CandleChart klines={data.klines} height={440} markers={poolMarkers} />
+        <CandleChart klines={data.klines} height={440} markers={poolMarkers} liveSymbol={symbol} />
       </Panel>
 
       <Panel title="Live signals now"

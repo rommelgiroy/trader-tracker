@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from tracker.backtest import run_backtest
 from tracker.clients import BinanceClient
 from tracker.config import Config
 from tracker.db import Store
@@ -98,7 +99,7 @@ def _fetch_live_klines(symbol: str, limit: int = 300) -> list[dict]:
     return BINANCE.klines(symbol, CFG.kline_interval, limit=limit)
 
 
-def _symbol_data(symbol: str, snaps_limit: int = 288, klines_limit: int = 300) -> dict:
+def _symbol_data(symbol: str, snaps_limit: int = 288, klines_limit: int = 2880) -> dict:
     """Stored history for tracked symbols; live Binance fetch as fallback /
     for untracked symbols (gainers & losers from the movers board).
     Live results are cached 30s — without this, every 20s UI poll re-fetches
@@ -124,7 +125,7 @@ def _symbol_data(symbol: str, snaps_limit: int = 288, klines_limit: int = 300) -
             raise HTTPException(404, f"symbol {symbol} not found on Binance: {e}")
     if not ks:
         try:
-            ks = _fetch_live_klines(symbol, limit=klines_limit)
+            ks = _fetch_live_klines(symbol, limit=min(klines_limit, 1000))  # Binance per-request cap
         except Exception:
             ks = []
     if not snaps and not ks:
@@ -149,6 +150,40 @@ def _latest_venue(symbol: str) -> list[dict]:
     return STORE.query(
         "SELECT venue, mark_price, funding_rate, open_interest, oi_value_usd, MAX(ts_ms) AS ts_ms "
         "FROM venue_snapshots WHERE symbol=? GROUP BY venue", (symbol,))
+
+
+_ticker_cache: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/symbols/{symbol}/ticker")
+def ticker(symbol: str):
+    """Live current-candle snapshot for chart ticking (Binance klines, 3s cache;
+    falls back to the latest stored kline if the live fetch fails)."""
+    _validate_symbol(symbol)
+    now = time.time()
+    hit = _ticker_cache.get(symbol)
+    if hit and now - hit[0] < 3:
+        return hit[1]
+    payload = None
+    try:
+        ks = BINANCE.klines(symbol, CFG.kline_interval, limit=2)
+        if ks:
+            last = ks[-1]
+            payload = {"symbol": symbol, "ts_ms": int(now * 1000), "price": last["close"],
+                       "candle": last, "prev_close": ks[-2]["close"] if len(ks) > 1 else last["close"],
+                       "live": True}
+    except Exception:  # noqa: BLE001 - fall back to stored data below
+        payload = None
+    if payload is None:
+        ks = STORE.klines(symbol, CFG.kline_interval, limit=2)
+        if not ks:
+            raise HTTPException(404, f"no candle data for symbol {symbol}")
+        last = ks[-1]
+        payload = {"symbol": symbol, "ts_ms": int(now * 1000), "price": last["close"],
+                   "candle": last, "prev_close": ks[-2]["close"] if len(ks) > 1 else last["close"],
+                   "live": False}
+    _ticker_cache[symbol] = (now, payload)
+    return payload
 
 
 @app.get("/api/health")
@@ -179,7 +214,7 @@ def overview():
 
 @app.get("/api/symbols/{symbol}/deepdive")
 def deepdive(symbol: str, snaps_limit: int = Query(288, ge=10, le=2000),
-             klines_limit: int = Query(300, ge=10, le=1000)):
+             klines_limit: int = Query(2880, ge=10, le=5000)):
     _validate_symbol(symbol)
     d = _symbol_data(symbol, snaps_limit, klines_limit)
     return {
@@ -378,7 +413,9 @@ def trade_plan(req: TradePlanRequest):
     plan = generate_trade_plan(
         symbol=req.symbol, direction=req.direction, entry_price=float(entry), klines=ks_closed,
         account_size=req.account_size, risk_pct=req.risk_pct, source=req.source,
-        signal_kind=req.signal_kind, score=req.score)
+        signal_kind=req.signal_kind, score=req.score,
+        min_risk_pct=CFG.thresholds.min_risk_pct, stop_mult=CFG.thresholds.stop_mult,
+        high_winrate=CFG.thresholds.high_winrate_mode)
     plan["klines"] = ks_closed[-120:]
     return plan
 
@@ -393,6 +430,56 @@ def save_trade_plan(req: TradePlanRequest):
 @app.get("/api/trade-plans")
 def list_trade_plans(limit: int = Query(20, ge=1, le=100)):
     return {"plans": STORE.recent_trade_plans(limit)}
+
+
+@app.delete("/api/trade-plans/{plan_id}")
+def delete_trade_plan(plan_id: int):
+    if not STORE.delete_trade_plan(plan_id):
+        raise HTTPException(404, "saved plan not found")
+    return {"ok": True, "deleted": plan_id}
+
+
+@app.get("/api/alerts")
+def list_alerts(limit: int = Query(50, ge=1, le=200)):
+    """Entry-hit alerts fired by the collector for saved plans (newest first)."""
+    return {"alerts": STORE.recent_alerts(limit), "unread": STORE.unread_alert_count()}
+
+
+class AlertReadRequest(BaseModel):
+    ids: list[int] | None = None  # None = mark all unread as read
+
+
+@app.post("/api/alerts/read")
+def read_alerts(req: AlertReadRequest):
+    return {"ok": True, "updated": STORE.mark_alerts_read(req.ids)}
+
+
+@app.get("/api/backtest")
+def backtest(fresh: bool = False):
+    """Causal backtest over stored history (cached 10 min; ~8s compute)."""
+    now = time.time()
+    hit = _live_cache.get("__backtest__")
+    if hit and not fresh and now - hit[0] < 600:
+        return hit[1]
+    result = run_backtest(STORE, CFG)
+    trades_sorted = sorted(result["trades"], key=lambda t: -t["entry_ts"])
+    seq_sorted = sorted(result["sequential"]["trades"], key=lambda t: -t["entry_ts"])
+    payload = {
+        "symbols": result["symbols"], "ranges": result["ranges"],
+        "signal_counts": result["signal_counts"], "skipped_signals": result["skipped_signals"],
+        "max_hold_candles": result["max_hold_candles"], "cost_pct": result["cost_pct"],
+        "overall": result["overall"], "by_kind": result["by_kind"],
+        "by_symbol": result["by_symbol"], "equity": result["equity"],
+        "trades": trades_sorted[:500], "trades_total": len(result["trades"]),
+        "sequential": {
+            "overall": result["sequential"]["overall"], "by_kind": result["sequential"]["by_kind"],
+            "by_symbol": result["sequential"]["by_symbol"], "equity": result["sequential"]["equity"],
+            "trades": seq_sorted[:500], "trades_total": len(result["sequential"]["trades"]),
+        },
+        "computed_at": int(now * 1000),
+    }
+    _live_cache["__backtest__"] = (now, payload)
+    return payload
 
 
 @app.get("/api/collector-health")

@@ -17,6 +17,21 @@ class Thresholds:
     oi_flush_pct_4h: float = 15.0
     sweep_lookback_candles: int = 20
     sweep_min_penetration_pct: float = 0.05
+    # Optimized defaults (see backtest.py): a fade only fires when a
+    # same-direction liquidity sweep closed within this window before it
+    # (0 disables the confirmation gate). Blind fades lost money gross+net
+    # over stored history; sweep-confirmed fades were the only fade subset
+    # with positive gross expectancy.
+    fade_confirm_sweep_hours: float = 2.0
+    # Planner stop-distance floor as % of entry. Below ~0.6% the 0.12%
+    # round-trip cost alone eats >0.2R and 1xATR stops whipsaw out.
+    min_risk_pct: float = 1.0
+    # High-winrate exit profile (chosen 2026-12-13): stop widened stop_mult x
+    # after the floor, exits 80% @ +0.4R / 20% @ +1.2R. In-sample ~75% winrate,
+    # PF ~1.11, both halves positive. Set high_winrate_mode=false (and
+    # stop_mult=1.0) to restore the staged pool-target profile.
+    stop_mult: float = 2.0
+    high_winrate_mode: bool = True
 
 
 @dataclass
@@ -59,6 +74,10 @@ class Config:
                 oi_flush_pct_4h=float(t.get("oi_flush_pct_4h", 15.0)),
                 sweep_lookback_candles=int(t.get("sweep_lookback_candles", 20)),
                 sweep_min_penetration_pct=float(t.get("sweep_min_penetration_pct", 0.05)),
+                fade_confirm_sweep_hours=float(t.get("fade_confirm_sweep_hours", 2.0)),
+                min_risk_pct=float(t.get("min_risk_pct", 1.0)),
+                stop_mult=float(t.get("stop_mult", 2.0)),
+                high_winrate_mode=bool(t.get("high_winrate_mode", True)),
             ),
             watch_addresses=list(hl.get("watch_addresses", [])),
             db_path=db_path,

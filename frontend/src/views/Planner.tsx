@@ -148,7 +148,7 @@ export default function Planner({ symbol, preset }: Props) {
           </div>
 
           <Panel title="Plan chart — entry, stop, targets">
-            <CandleChart klines={chartKlines} height={480} priceLines={lines} showVolume />
+            <CandleChart klines={chartKlines} height={480} priceLines={lines} showVolume liveSymbol={symbol} />
             <div className="panel-body" style={{ paddingTop: 0 }}>
               <span className="caption">
                 {direction.toUpperCase()} from {plan.signal_kind ?? plan.source}
@@ -196,8 +196,7 @@ export default function Planner({ symbol, preset }: Props) {
                 {plan.reasons.map((r, i) => <li key={i}>{r}</li>)}
               </ul>
               <p className="caption" style={{ marginTop: 12 }}>
-                Suggested exits: close {plan.take_profits[0]?.exit_pct ?? 50}% at TP1, {plan.take_profits[1]?.exit_pct ?? 30}% at TP2,{" "}
-                {plan.take_profits[2]?.exit_pct ?? 20}% at TP3. Estimates for paper trading — confirm with your own setup. Not financial advice.
+                Suggested exits: {plan.take_profits.map((tp, i) => `close ${tp.exit_pct}% at TP${i + 1}`).join(", ")}. Estimates for paper trading — confirm with your own setup. Not financial advice.
               </p>
             </Panel>
           </div>
@@ -208,7 +207,7 @@ export default function Planner({ symbol, preset }: Props) {
         {saved.data?.plans.length ? (
           <div className="tbl-wrap">
             <table className="tbl">
-              <thead><tr><th>Saved (UTC)</th><th>Symbol</th><th>Direction</th><th className="r">Entry</th><th className="r">Stop</th><th className="r">TP1</th><th className="r">TP2</th><th className="r">TP3</th><th className="r">Qty</th></tr></thead>
+              <thead><tr><th>Saved (UTC)</th><th>Symbol</th><th>Direction</th><th className="r">Entry</th><th className="r">Stop</th><th className="r">TP1</th><th className="r">TP2</th><th className="r">TP3</th><th className="r">Qty</th><th></th></tr></thead>
               <tbody>
                 {saved.data.plans.map((p) => (
                   <tr key={p.id}>
@@ -221,6 +220,12 @@ export default function Planner({ symbol, preset }: Props) {
                     <td className="r mono">{fmtPrice(p.tp2)}</td>
                     <td className="r mono">{fmtPrice(p.tp3)}</td>
                     <td className="r mono">{fmtNum(p.qty, 4)}</td>
+                    <td className="r">
+                      <button className="btn" title="Delete this saved plan (stops its entry alert)"
+                        onClick={async () => { try { await api.deletePlan(p.id); saved.refetch(); } catch { /* next poll resyncs */ } }}>
+                        Delete
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -53,6 +53,16 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+async function delJson<T>(path: string): Promise<T> {
+  const res = await fetch(path, { method: "DELETE", headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json())?.detail ?? detail; } catch { /* keep statusText */ }
+    throw new Error(`${res.status} — ${detail}`);
+  }
+  return res.json() as Promise<T>;
+}
+
 export const api = {
   overview: () => getJson<{ symbols: OverviewRow[]; counts: Record<string, number> }>("/api/overview"),
   deepdive: (symbol: string) =>
@@ -62,6 +72,7 @@ export const api = {
     getJson<{ symbol: string; last_price: number | null; pools: Pool[]; clusters: Cluster[] }>(`/api/liquidity/${encodeURIComponent(symbol)}`),
   marketMovers: () =>
     getJson<{ gainers: MarketMover[]; losers: MarketMover[]; tracked_symbols: string[]; core_symbols: string[]; updated_ts: number }>("/api/market-movers"),
+  backtest: (fresh = false) => getJson<BacktestData>(`/api/backtest${fresh ? "?fresh=1" : ""}`),
   whales: (symbol: string) => getJson<WhalesData>(`/api/whales?symbol=${symbol}`),
   signals: () => getJson<{ signals: SignalLogRow[] }>("/api/signals"),
   health: () => getJson<HealthData>("/api/collector-health"),
@@ -72,6 +83,10 @@ export const api = {
     postJson<{ symbol: string; tracked: boolean; already: boolean }>(`/api/symbols/${encodeURIComponent(symbol)}/untrack`, {}),
   savePlan: (body: PlanRequest) => postJson<{ id: number; plan: TradePlan }>("/api/trade-plans", body),
   listPlans: () => getJson<{ plans: SavedPlan[] }>("/api/trade-plans"),
+  deletePlan: (id: number) => delJson<{ ok: boolean; deleted: number }>(`/api/trade-plans/${id}`),
+  ticker: (symbol: string) => getJson<TickerData>(`/api/symbols/${encodeURIComponent(symbol)}/ticker`),
+  alerts: () => getJson<{ alerts: AlertRow[]; unread: number }>("/api/alerts"),
+  markAlertsRead: (ids?: number[]) => postJson<{ ok: boolean; updated: number }>("/api/alerts/read", { ids: ids ?? null }),
 };
 
 export interface PlanRequest {
@@ -91,6 +106,29 @@ export interface WhalesData {
 }
 export interface SignalLogRow extends Signal { next_close?: number | null; fwd_move_pct?: number | null; }
 export interface MarketMover { symbol: string; last_price: number; price_change_pct: number; quote_volume_usd: number; tracked: boolean; }
+export interface BtStats { trades: number; win_rate_pct: number; avg_r_net: number; total_r_net: number; total_r_gross: number; profit_factor: number | null; max_drawdown_r: number; avg_hold_candles: number; }
+export interface BtKind extends BtStats { kind: string; direction: string; }
+export interface BtSymbol extends BtStats { symbol: string; }
+export interface BtTrade {
+  symbol: string; kind: string; direction: string; score: number; signal_ts: number;
+  entry_ts: number; entry_price: number; stop_loss: number; tp1?: number | null; tp2?: number | null; tp3?: number | null;
+  exit_ts: number; exit_reason: string; tp_hits: number; hold_candles: number;
+  r_gross: number; cost_r: number; r_net: number;
+}
+export interface BtDataset { overall: BtStats; by_kind: BtKind[]; by_symbol?: BtSymbol[]; equity: Array<{ ts: number; cum_r: number }>; trades: BtTrade[]; trades_total: number; }
+export interface BacktestData extends BtDataset {
+  symbols: string[]; ranges: Record<string, { snapshots: number; klines: number; from_ts: number; to_ts: number }>;
+  signal_counts: Record<string, number>; skipped_signals: number; max_hold_candles: number; cost_pct: number;
+  sequential: BtDataset; computed_at: number;
+}
+export interface TickerData {
+  symbol: string; ts_ms: number; price: number; candle: Kline; prev_close: number; live: boolean;
+}
+export interface AlertRow {
+  id: number; ts_ms: number; plan_id?: number | null; symbol: string; kind: string;
+  direction?: string | null; level_price?: number | null; trigger_price?: number | null;
+  message?: string | null; read_at_ms?: number | null;
+}
 export interface SavedPlan {
   id: number; ts_ms: number; symbol: string; direction: string; signal_kind?: string | null; score?: number | null;
   entry_price: number; stop_loss: number; tp1?: number | null; tp2?: number | null; tp3?: number | null;

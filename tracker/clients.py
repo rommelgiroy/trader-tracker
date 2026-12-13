@@ -83,6 +83,20 @@ class BinanceClient:
     def premium_index(self, symbol) -> dict:
         return _get_json(f"{self.base}/fapi/v1/premiumIndex?symbol={urllib.parse.quote(symbol, safe='')}")
 
+    def funding_history(self, symbol, start_ms=None, end_ms=None, limit=1000) -> list[dict]:
+        """Settled funding payments (every 8h): [{funding_time, funding_rate, mark_price}].
+        The futures/data hist endpoints have no funding series, so without this,
+        backfilled snapshots carry funding_rate=NULL for all but the latest bucket
+        and the backtest silently scores fades with no funding component."""
+        params = {"symbol": symbol, "limit": limit}
+        if start_ms is not None:
+            params["startTime"] = start_ms
+        if end_ms is not None:
+            params["endTime"] = end_ms
+        raw = _get_json(f"{self.base}/fapi/v1/fundingRate?{urllib.parse.urlencode(params)}")
+        return [{"funding_time": int(r["fundingTime"]), "funding_rate": float(r["fundingRate"]),
+                 "mark_price": float(r["markPrice"]) if r.get("markPrice") else None} for r in raw]
+
     def klines(self, symbol, interval="15m", limit=500, start_ms=None, end_ms=None) -> list[dict]:
         params = {"symbol": symbol, "interval": interval, "limit": limit}
         if start_ms is not None:

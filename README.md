@@ -101,7 +101,7 @@ One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m 
 
 1. **Overview** — per-symbol fade score, funding, retail vs top-trader L/S, 24h divergence chart
 2. **Symbol Deep-Dive** — price/OI/funding/positioning charts + live signals with reasons
-3. **Trade Planner** — entry zone, stop loss (structure ± ATR buffer), TP1/TP2/TP3 (liquidity pools / R-multiples), position size from account + risk %; plans can be saved to the log
+3. **Trade Planner** — entry zone, stop loss (structure ± ATR buffer), TP1/TP2/TP3 (liquidity pools / R-multiples), position size from account + risk %; plans can be saved to the log. Saved plans are watched by the collector: when price returns to a plan's entry zone (±0.25×risk distance) after moving away, an **entry-hit alert** fires — bell badge + toast (and browser notification if granted) in the top bar; alerts persist in the DB and can be marked read from the bell panel
 4. **Whales & Large Trades** — flagged whale-sized trades, liquidations (if WS running), Hyperliquid watch wallets
 5. **Liquidity Map** — swing pools (equal highs/lows = resting stop liquidity) + estimated liquidation clusters
 6. **Signal Log** — every fired signal with its reasoning and a crude next-close move check
@@ -111,12 +111,51 @@ One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m 
 
 | Kind | Meaning |
 |---|---|
-| `fade_retail_long` / `fade_retail_short` | Crowd extreme + funding extreme + smart-money divergence + taker exhaustion (score ≥ 40) |
+| `fade_retail_long` / `fade_retail_short` | Crowd extreme + funding extreme + smart-money divergence + taker exhaustion (score ≥ 40), **confirmed by a same-direction liquidity sweep within 2h** |
 | `liquidity_sweep_high` / `liquidity_sweep_low` | 15m wick beyond prior 20-candle high/low, closes back inside |
 | `oi_flush` | Open interest down ≥15% in ~4h — forced unwind |
 
 All thresholds live in `config.toml` `[thresholds]`. Signals are logged with a
 15-minute dedupe cooldown per kind+symbol+direction. Nothing auto-trades.
+
+The Trade Planner floors stop distance at `min_risk_pct` (default 1% of entry):
+below ~0.6% risk the 0.12% round-trip cost alone eats >0.2R per trade. It then
+widens the stop by `stop_mult` (default ×2) and uses the high-winrate exit
+profile (`high_winrate_mode`): 80% out at +0.4R, 20% at +1.2R. Set
+`high_winrate_mode=false` and `stop_mult=1.0` for the original staged
+pool-target exits (50/30/20).
+
+## Backtest
+
+```bash
+python -m tracker.backtest            # causal, writes backtest_results/{summary,trades.csv}
+python -m tracker.backtest --max-hold 96 --cost-pct 0.0006   # variants
+```
+
+Method: signals generated causally from stored snapshots/klines (fade scoring
+on a forward-filled composite, sweeps on closed candles, confirmation gate as
+live), entry at the next 15m open, exits 50/30/20 across TP1/TP2/TP3 vs the
+stop (stop wins same-candle ties), costs deducted in R. Report both views:
+**all signals** (overlapping re-entries — what blind signal-following earns)
+and **sequential** (one open position per symbol — the planner workflow).
+Historical funding is backfilled from Binance `fundingRate` settlements as a
+causal step function (last settled rate), since the snapshot endpoints carry
+no funding history.
+
+Optimization findings (7 days of stored history, one downtrend-heavy regime —
+indicative only, re-run as history grows): the blind signal stream lost money
+gross *and* net (sequential PF 0.69, −89R). Requiring sweep confirmation for
+fades flipped gross to +42R; the planner's 1% min-risk floor then offset the
+0.12% costs. The default exit profile is now the high-winrate one (stop ×2,
+80% @ +0.4R / 20% @ +1.2R; `high_winrate_mode` in `[thresholds]`): sequential
+**74% winrate, PF 1.13, +5.7R, maxDD 9.8R** vs the staged profile's 51% wins /
+PF 1.08 / maxDD 23R at similar expectancy. A pure +0.3R scalp reached 80%
+wins on BTC but *lost* money (PF 0.68) — winrate without payoff is worthless.
+All of these are statistically indistinguishable from breakeven at this
+sample size; paper-trade forward and re-run as history grows. Trend/EMA
+alignment gates, higher score thresholds (max fade score in calm-funding
+regimes is ~50), breakeven-after-TP1 and episode cooldowns were tested and
+rejected.
 
 ## Layout
 
@@ -128,7 +167,8 @@ tracker/
   db.py                SQLite store (snapshots, klines, trades, liquidations, signals)
   signals.py           fade scoring, sweep & OI-flush detection (pure, unit-tested)
   liquidity.py         swing pools + estimated liquidation clusters
-  tradeplan.py         entry/SL/TP/position-size generator (structure + ATR + pools)
+  tradeplan.py         entry/SL/TP/position-size generator (structure + ATR + pools, min-risk floor)
+  backtest.py          causal backtest over stored history (CLI + API)
   ws_liquidations.py   optional live liquidation stream
 app.py                 Streamlit dashboard
 tests/test_tracker.py  stdlib unittest suite

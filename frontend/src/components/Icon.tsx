@@ -37,3 +37,11 @@ export const RefreshIcon = ({ size = 15 }: IconProps) => (
 export const RankIcon = ({ size = 16 }: IconProps) => (
   <svg {...base(size)}><path d="M5 20v-6M12 20V5M19 20v-9" /><path d="M3 20h18" /></svg>
 );
+
+export const HistoryIcon = ({ size = 16 }: IconProps) => (
+  <svg {...base(size)}><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1" /><path d="M3.5 4v4.5H8" /><path d="M12 7.5V12l3 2" /></svg>
+);
+
+export const BellIcon = ({ size = 16 }: IconProps) => (
+  <svg {...base(size)}><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15L6 16Z" /><path d="M10.3 21a2 2 0 0 0 3.4 0" /></svg>
+);

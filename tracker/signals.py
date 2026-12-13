@@ -191,14 +191,50 @@ def latest_composite(snapshots: list[dict], lookback: int = 12) -> dict:
     return base
 
 
+def _recent_sweep(klines: list[dict], th: Thresholds) -> tuple[str, int] | None:
+    """(direction, ts_ms) of the most recent sweep whose candle closed within
+    `fade_confirm_sweep_hours` of the last candle, else None. The last candle
+    in `klines` is the most recent *closed* one (caller's job to drop the
+    still-forming bar, as live/backtest do)."""
+    window_ms = th.fade_confirm_sweep_hours * 3_600_000
+    if not klines or window_ms <= 0:
+        return None
+    last_ts = klines[-1]["ts_ms"]
+    for end in range(len(klines), 0, -1):
+        if last_ts - klines[end - 1]["ts_ms"] > window_ms:
+            break
+        sig = detect_sweep(klines[:end], th)
+        if sig:
+            return sig["direction"], klines[end - 1]["ts_ms"]
+    return None
+
+
 def evaluate(symbol: str, snapshots: list[dict], klines: list[dict], th: Thresholds) -> list[dict]:
-    """All signals for one symbol from latest data. Snapshots/klines ascending by ts."""
+    """All signals for one symbol from latest data. Snapshots/klines ascending by ts.
+
+    Fade signals are gated on price confirmation when
+    `th.fade_confirm_sweep_hours > 0`: a same-direction liquidity sweep must
+    have closed within that window (recent wick rejection = the crowded side
+    just got hunted). Blind fades (persistent positioning extremes with no
+    rejection) were loss-making gross and net in backtest; the confirmed
+    subset was the only fade variant with positive gross expectancy.
+    Set the threshold to 0 to restore blind fade emission. With the gate on
+    and no klines, no fade can confirm, so none fire. Sweeps themselves and
+    OI flushes are always emitted standalone."""
     if not snapshots:
         return []
     snap = latest_composite(snapshots)
     ts = snapshots[-1]["ts_ms"]
     out = []
-    for sig in fade_scores(snap, th):
+    fades = fade_scores(snap, th)
+    if fades and th.fade_confirm_sweep_hours > 0:
+        recent = _recent_sweep(klines, th)
+        fades = [s for s in fades if recent and s["direction"] == recent[0]]
+        for s in fades:
+            gap_h = (klines[-1]["ts_ms"] - recent[1]) / 3_600_000 if klines else 0.0
+            s["reasons"] = [*s["reasons"],
+                            f"confirmed: same-direction liquidity sweep {gap_h:.1f}h ago"]
+    for sig in fades:
         out.append({"ts_ms": ts, "symbol": symbol, **sig})
     flush = detect_oi_flush(snapshots, th)
     if flush:

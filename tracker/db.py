@@ -103,6 +103,24 @@ CREATE TABLE IF NOT EXISTS trade_plans (
     notional_usd REAL,
     reasons_json TEXT
 );
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    plan_id INTEGER,           -- trade_plans.id this alert belongs to (nullable for future kinds)
+    symbol TEXT NOT NULL,
+    kind TEXT NOT NULL,        -- entry_hit (price returned to a saved plan's entry zone)
+    direction TEXT,
+    level_price REAL,          -- the level that was hit (plan entry)
+    trigger_price REAL,        -- price observed when it fired
+    message TEXT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    read_at_ms INTEGER         -- NULL = unread
+);
+CREATE TABLE IF NOT EXISTS alert_state (
+    key TEXT PRIMARY KEY,      -- e.g. "plan:123:entry"
+    alerted INTEGER NOT NULL DEFAULT 0,
+    updated_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS collector_health (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
@@ -113,6 +131,7 @@ CREATE TABLE IF NOT EXISTS collector_health (
 CREATE INDEX IF NOT EXISTS idx_snapshots_symbol_ts ON snapshots(symbol, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_klines_symbol_ts ON klines(symbol, interval, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals(symbol, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts_ms);
 """
 
 SNAPSHOT_COLS = ["mark_price", "funding_rate", "open_interest", "oi_value_usd",
@@ -239,6 +258,69 @@ class Store:
 
     def recent_trade_plans(self, limit: int = 20) -> list[dict]:
         return self.query("SELECT * FROM trade_plans ORDER BY ts_ms DESC LIMIT ?", (limit,))
+
+    def delete_trade_plan(self, plan_id: int) -> bool:
+        """Delete a saved plan and its alert watch-state. Fired alerts are kept
+        as history (their message carries the details). Returns True if a plan
+        row was deleted."""
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM trade_plans WHERE id=?", (plan_id,))
+            if cur.rowcount > 0:
+                self.conn.execute("DELETE FROM alert_state WHERE key=?", (f"plan:{plan_id}:entry",))
+            self.conn.commit()
+        return cur.rowcount > 0
+
+    def plans_for_watch(self, limit: int = 200) -> list[dict]:
+        """Saved plans the alert engine watches for entry hits (most recent first)."""
+        return self.query("SELECT * FROM trade_plans ORDER BY ts_ms DESC LIMIT ?", (limit,))
+
+    # -- alerts ---------------------------------------------------------------
+    def insert_alert(self, alert: dict) -> bool:
+        """Insert an alert unless its dedupe_key already exists. Returns True if inserted."""
+        dedupe_key = alert.get("dedupe_key") or (
+            f"plan:{alert.get('plan_id')}:{alert['kind']}:{int(alert['ts_ms']) // 60_000}")
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO alerts(ts_ms, plan_id, symbol, kind, direction, "
+                "level_price, trigger_price, message, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?)",
+                (int(alert["ts_ms"]), alert.get("plan_id"), alert["symbol"], alert["kind"],
+                 alert.get("direction"), alert.get("level_price"), alert.get("trigger_price"),
+                 alert.get("message"), dedupe_key))
+            self.conn.commit()
+        return cur.rowcount > 0
+
+    def recent_alerts(self, limit: int = 50) -> list[dict]:
+        return self.query("SELECT * FROM alerts ORDER BY ts_ms DESC LIMIT ?", (limit,))
+
+    def unread_alert_count(self) -> int:
+        return self.query("SELECT COUNT(*) AS n FROM alerts WHERE read_at_ms IS NULL")[0]["n"]
+
+    def mark_alerts_read(self, ids: list[int] | None = None) -> int:
+        """Mark alerts read (all unread, or only the given ids). Returns rows updated."""
+        now = int(time.time() * 1000)
+        with self._lock:
+            if ids:
+                ph = ",".join("?" * len(ids))
+                cur = self.conn.execute(
+                    f"UPDATE alerts SET read_at_ms=? WHERE read_at_ms IS NULL AND id IN ({ph})",
+                    (now, *ids))
+            else:
+                cur = self.conn.execute(
+                    "UPDATE alerts SET read_at_ms=? WHERE read_at_ms IS NULL", (now,))
+            self.conn.commit()
+        return cur.rowcount
+
+    def get_alert_state(self, key: str) -> dict | None:
+        rows = self.query("SELECT * FROM alert_state WHERE key=?", (key,))
+        return rows[0] if rows else None
+
+    def set_alert_state(self, key: str, alerted: bool, now_ms: int):
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO alert_state(key, alerted, updated_ms) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET alerted=excluded.alerted, updated_ms=excluded.updated_ms",
+                (key, int(bool(alerted)), int(now_ms)))
+            self.conn.commit()
 
     def record_health(self, source: str, ok: bool, detail: str = ""):
         with self._lock:

@@ -10,10 +10,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import logging
 import time
 
 from .clients import BinanceClient, BybitClient, HyperliquidClient
+from .alerts import check_entry_alerts
 from .config import Config
 from .db import Store
 from .signals import evaluate
@@ -32,6 +34,37 @@ def merge_hist(rows_by_field: dict[str, list[dict]], field_map: dict[str, str]) 
             ts = int(r["timestamp"])
             merged.setdefault(ts, {"ts_ms": ts})[col] = r
     return [merged[ts] for ts in sorted(merged)]
+
+
+def attach_funding_step(rows: list[dict], funding_rows: list[dict]) -> list[dict]:
+    """Stamp each snapshot row with the most recently *settled* funding rate
+    (funding_time <= row ts) — a causal step function: the value known at that
+    moment, never a future settlement. Rows keep any existing funding_rate
+    if no settlement precedes them. Pure function (unit-tested)."""
+    if not rows or not funding_rows:
+        return rows
+    times = [r["funding_time"] for r in funding_rows]
+    rates = [r["funding_rate"] for r in funding_rows]
+    for r in rows:
+        i = bisect.bisect_right(times, r["ts_ms"]) - 1
+        if i >= 0:
+            r["funding_rate"] = rates[i]
+    return rows
+
+
+def fetch_funding_history(client, symbol: str, start_ms: int, end_ms: int) -> list[dict]:
+    """All settled funding rows in [start_ms, end_ms], paginating by last time."""
+    out, cursor = [], start_ms
+    while cursor <= end_ms:
+        batch = client.funding_history(symbol, start_ms=cursor, end_ms=end_ms, limit=1000)
+        if not batch:
+            break
+        out.extend(batch)
+        nxt = batch[-1]["funding_time"] + 1
+        if nxt <= cursor or len(batch) < 1000:
+            break
+        cursor = nxt
+    return out
 
 
 def flag_whale_trades(trades: list[dict], threshold_usd: float,
@@ -155,6 +188,13 @@ class Collector:
         # futures/data hist endpoints are END-anchored: a call returns the latest
         # `limit` rows within [startTime, endTime]. Page backwards in
         # limit*period-sized windows (verified live against the API).
+        # Settled funding history (step function) so backfilled snapshots carry
+        # a causal funding_rate instead of NULL — tolerant of endpoint failure.
+        funding_rows: list[dict] = []
+        try:
+            funding_rows = fetch_funding_history(self.binance, symbol, start - 8 * 3600_000, end)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s funding history failed: %s", symbol, e)
         window = PAGE * self._period_ms(self.cfg.snapshot_period)
         page_end = end
         first_page = True
@@ -163,6 +203,7 @@ class Collector:
             rows = self.fetch_binance_snapshots(symbol, start_ms=page_start, end_ms=page_end)
             if not rows:
                 break
+            attach_funding_step(rows, funding_rows)
             if first_page:
                 self.attach_live_funding(symbol, rows)
                 first_page = False
@@ -172,9 +213,10 @@ class Collector:
                 break
             page_end = nxt_end
             time.sleep(0.15)
-        # klines backfill (15m, 30d max useful)
+        # klines backfill: at least 30d regardless of snapshot backfill_days, so
+        # long-period indicators (e.g. EMA200 on 1H) have enough warmup candles
         k_total = 0
-        cursor = start
+        cursor = end - max(days, 30) * 24 * 3600 * 1000
         while cursor < end:
             ks = self.binance.klines(symbol, self.cfg.kline_interval, PAGE, start_ms=cursor, end_ms=end)
             if not ks:
@@ -279,6 +321,26 @@ class Collector:
                         log.info("SIGNAL %s %s %s score=%.0f %s", symbol, sig["kind"],
                                  sig["direction"], sig["score"], "; ".join(sig["reasons"]))
         summary["_signals_fired"] = fired
+
+        # entry-hit alerts for saved trade plans (price back at a plan's entry)
+        summary["_alerts_fired"] = 0
+        try:
+            prices: dict[str, float] = {}
+            for plan in self.store.plans_for_watch(limit=200):
+                sym = plan["symbol"]
+                if sym in prices:
+                    continue
+                last_ks = self.store.klines(sym, self.cfg.kline_interval, limit=1)
+                # freshness guard: never alert off a stale close (untracked symbol)
+                if last_ks and time.time() * 1000 - last_ks[-1]["ts_ms"] < 2 * 3600_000:
+                    prices[sym] = last_ks[-1]["close"]
+            fired_alerts = check_entry_alerts(self.store, prices, int(time.time() * 1000))
+            for a in fired_alerts:
+                log.info("ALERT %s", a["message"])
+            summary["_alerts_fired"] = len(fired_alerts)
+        except Exception as e:  # noqa: BLE001
+            log.warning("entry alerts failed: %s", e)
+
         summary["_counts"] = self.store.counts()
         return summary
 

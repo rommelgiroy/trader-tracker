@@ -15,6 +15,10 @@ funding_extreme = 0.0005
 oi_flush_pct_4h = 15.0            # OI drop % over ~4h that counts as a forced unwind
 sweep_lookback_candles = 20       # prior candles a sweep is measured against
 sweep_min_penetration_pct = 0.05  # wick must exceed prior high/low by at least this %
+fade_confirm_sweep_hours = 2.0    # fade fires only if a same-direction sweep closed within this window (0 = blind fade, pre-optimization behavior)
+min_risk_pct = 1.0                # planner stop-distance floor (% of entry); keeps round-trip cost <= ~0.12R (0 disables)
+stop_mult = 2.0                   # widen the (floored) planner stop by this factor (1.0 disables)
+high_winrate_mode = true          # exits: 80% @ +0.4R, 20% @ +1.2R on the widened stop. false = staged pool targets (50/30/20)
 
 [hyperliquid]
 # Optional: real whale wallets to track positions/fills for (public, no keys).
