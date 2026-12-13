@@ -143,3 +143,4 @@ data/tracker.db        created on first run (gitignored)
 - Next steps if you validate signals: Telegram alerts, Postgres, FastAPI serving the same engine, execution bot.
 # trader-tracker
 # trader-tracker
+# trader-tracker
