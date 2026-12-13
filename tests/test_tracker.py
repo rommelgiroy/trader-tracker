@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tracker.collector import attach_funding_step, flag_whale_trades, merge_shaped, shape_rows
-from tracker.config import Thresholds
+from tracker.config import Config, Thresholds
 from tracker.db import Store
 from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools, swing_points
 from tracker.alerts import check_entry_alerts
@@ -52,6 +52,34 @@ class TestFadeScores(unittest.TestCase):
         for s in sigs:
             self.assertLess(s["score"], 60)  # no divergence/taker help
 
+    def test_features_logged(self):
+        sigs = fade_scores(snap(retail_long_short=2.1, top_position_ls=0.7,
+                                funding_rate=0.0006, taker_ratio=0.7), TH)
+        s = [x for x in sigs if x["kind"] == "fade_retail_long"][0]
+        f = s["features"]
+        self.assertGreater(f["crowd_score"], 0)
+        self.assertGreater(f["funding_score"], 0)
+        self.assertGreater(f["divergence_score"], 0)
+        self.assertGreater(f["taker_score"], 0)
+        self.assertEqual(f["retail_long_short"], 2.1)
+        self.assertEqual(f["taker_ratio"], 0.7)
+
+    def test_required_components_gate(self):
+        # crowd+funding only (top traders agree, takers chase): baseline may
+        # score, but requiring divergence+taker must suppress it entirely
+        crowded_only = snap(retail_long_short=2.1, top_position_ls=1.8,
+                            funding_rate=0.0006, taker_ratio=1.4)
+        th_req = Thresholds(fade_required_components=("crowd", "divergence", "taker"))
+        self.assertEqual(fade_scores(crowded_only, th_req), [])
+        full = snap(retail_long_short=2.1, top_position_ls=0.7,
+                    funding_rate=0.0006, taker_ratio=0.7)
+        sigs = fade_scores(full, th_req)
+        self.assertTrue(any(s["kind"] == "fade_retail_long" for s in sigs))
+
+    def test_required_components_unknown_raises(self):
+        with self.assertRaises(ValueError):
+            fade_scores(snap(), Thresholds(fade_required_components=("bogus",)))
+
 
 class TestSweepAndFlush(unittest.TestCase):
     def _candles(self):
@@ -67,6 +95,29 @@ class TestSweepAndFlush(unittest.TestCase):
         self.assertIsNotNone(sig)
         self.assertEqual(sig["kind"], "liquidity_sweep_high")
         self.assertEqual(sig["direction"], "short")
+
+    def test_sweep_features_and_v2_gate(self):
+        # prior candles: high=101 low=99 close=100 -> ATR(14)=2.0
+        # strong sweep: wick to 102 (1.0 penetration = 0.5 ATR), close 100.8
+        # on a 100..102 candle -> rejection (102-100.8)/2 = 0.6
+        ks = self._candles()
+        ks[-1] = {"ts_ms": 29 * 900_000, "open": 100.5, "high": 102.0, "low": 100.0,
+                  "close": 100.8, "volume": 50.0}
+        sig = detect_sweep(ks, TH)
+        self.assertIsNotNone(sig)
+        f = sig["features"]
+        self.assertEqual(f["swept_level"], 101.0)
+        self.assertAlmostEqual(f["penetration_atr"], 0.5, places=3)
+        self.assertAlmostEqual(f["rejection_strength"], 0.6, places=3)
+        th_v2 = Thresholds(sweep_v2_min_penetration_atr=0.25,
+                           sweep_v2_min_rejection_strength=0.5)
+        self.assertIsNotNone(detect_sweep(ks, th_v2))  # strong sweep passes v2
+
+        # weak sweep: wick 101.2 (0.2 = 0.1 ATR), close 100.9 -> rejection 0.25
+        ks[-1] = {"ts_ms": 29 * 900_000, "open": 100.5, "high": 101.2, "low": 100.0,
+                  "close": 100.9, "volume": 50.0}
+        self.assertIsNotNone(detect_sweep(ks, TH))       # baseline still fires
+        self.assertIsNone(detect_sweep(ks, th_v2))       # v2 rejects it
 
     def test_no_sweep_on_normal_candle(self):
         self.assertIsNone(detect_sweep(self._candles(), TH))
@@ -305,7 +356,9 @@ class TestTradePlan(unittest.TestCase):
         self.assertAlmostEqual(long_plan["take_profits"][1]["price"], 102.4, places=6)
 
 
-from tracker.backtest import generate_events, simulate_trade
+from tracker.backtest import (apply_entry_confirm, ema_series, filter_disabled_kinds,
+                              find_retest_entry, generate_events, simulate_trade, trend_gate_ok)
+from tracker.backtest_long import sweep_events
 
 
 def _candle(i, o, h, l, c):
@@ -369,6 +422,196 @@ class TestBacktestMechanics(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "fade_retail_long" for e in after))
         before = generate_events("BTCUSDT", snaps_from(0), ks, th)
         self.assertFalse(any(e["kind"] == "fade_retail_long" for e in before))
+
+
+    def test_simulate_trade_logs_features_and_excursions(self):
+        ks = [_candle(0, 100, 104, 96, 102),     # entry candle: MFE +0.4R, MAE -0.4R raw
+              _candle(1, 102, 111, 101, 110)]     # TP1 (+1R) hit on 2nd candle
+        ev = {"symbol": "BTCUSDT", "kind": "liquidity_sweep_low", "direction": "long",
+              "score": 70, "ts_ms": 0,
+              "features": {"penetration_atr": 0.5, "rejection_strength": 0.6,
+                           "crowd_score": None}}
+        t = simulate_trade(ev, ks, 0, PLAN_LONG, cost_pct=0.0012)
+        self.assertEqual(t["penetration_atr"], 0.5)
+        self.assertEqual(t["rejection_strength"], 0.6)
+        self.assertIsNone(t["crowd_score"])       # inapplicable features stay None
+        self.assertIsNone(t["retail_long_short"])
+        self.assertEqual(t["time_to_tp1_candles"], 2)
+        self.assertAlmostEqual(t["mfe_r"], 1.1, places=3)
+        self.assertAlmostEqual(t["mae_r"], -0.4, places=3)
+        self.assertAlmostEqual(t["risk_pct_of_entry"], 10.0, places=3)
+
+    def test_generate_events_fade_require_gate(self):
+        # crowd+funding only (top agrees, takers chase the crowd): baseline
+        # fade confirms off the sweep; requiring divergence/taker suppresses it
+        def snaps_from(ts0, n=10):
+            return [{"ts_ms": ts0 + i * 300_000, "retail_long_short": 2.2, "retail_long_pct": 69.0,
+                     "top_position_ls": 1.8, "top_account_ls": 1.2, "taker_ratio": 1.4,
+                     "funding_rate": 0.0006, "open_interest": 1000.0, "mark_price": 100.0}
+                    for i in range(n)]
+        ks = [{"ts_ms": i * 900_000, "open": 100.0, "high": 101.0, "low": 99.0,
+               "close": 100.0, "volume": 10.0} for i in range(40)]
+        ks[25] = {"ts_ms": 25 * 900_000, "open": 100.5, "high": 102.0, "low": 100.0,
+                  "close": 100.8, "volume": 50.0}
+        base = generate_events("BTCUSDT", snaps_from(25 * 900_000), ks, Thresholds())
+        th_req = Thresholds(fade_required_components=("crowd", "divergence", "taker"))
+        req = generate_events("BTCUSDT", snaps_from(25 * 900_000), ks, th_req)
+        self.assertTrue(any(e["kind"] == "fade_retail_long" for e in base))
+        self.assertFalse(any(e["kind"] == "fade_retail_long" for e in req))
+        # events carry feature dicts for trade logging
+        fade_ev = [e for e in base if e["kind"] == "fade_retail_long"][0]
+        self.assertIn("crowd_score", fade_ev["features"])
+        self.assertIn("sweep_age_hours", fade_ev["features"])
+
+
+class TestExperimentConfig(unittest.TestCase):
+    def test_thresholds_parse_experiment_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.toml"
+            p.write_text(
+                '[collector]\nsymbols = ["BTCUSDT"]\n[thresholds]\n'
+                'fade_required_components = ["crowd", "Divergence", "taker"]\n'
+                'sweep_v2_min_penetration_atr = 0.25\n'
+                'sweep_v2_min_rejection_strength = 0.5\n'
+                '[storage]\ndb_path = "x.db"\n')
+            cfg = Config.load(p)
+            self.assertEqual(cfg.thresholds.fade_required_components,
+                             ("crowd", "divergence", "taker"))
+            self.assertEqual(cfg.thresholds.sweep_v2_min_penetration_atr, 0.25)
+            self.assertEqual(cfg.thresholds.sweep_v2_min_rejection_strength, 0.5)
+
+    def test_defaults_preserve_live_behavior(self):
+        th = Thresholds()
+        self.assertEqual(th.fade_required_components, ())
+        self.assertEqual(th.sweep_v2_min_penetration_atr, 0.0)
+        self.assertEqual(th.sweep_v2_min_rejection_strength, 0.0)
+
+
+class TestExperiment2Mechanics(unittest.TestCase):
+    def test_time_stop_exits_when_tp1_not_hit(self):
+        ks = [_candle(0, 100, 101, 99, 100),
+              _candle(1, 100, 102, 99, 101),   # elapsed 2, no TP1 (110) -> time-stop at close 101
+              _candle(2, 101, 115, 100, 114)]  # would have hit TP1; must not be reached
+        ev = {"symbol": "BTCUSDT", "kind": "liquidity_sweep_low", "direction": "long",
+              "score": 70, "ts_ms": 0}
+        t = simulate_trade(ev, ks, 0, PLAN_LONG, time_stop_candles=2)
+        self.assertEqual(t["exit_reason"], "time_stop")
+        self.assertEqual(t["hold_candles"], 2)
+        self.assertEqual(t["tp_hits"], 0)
+        self.assertAlmostEqual(t["r_gross"], 0.1, places=3)  # (101-100)/10
+
+    def test_time_stop_does_not_exit_after_tp1(self):
+        ks = [_candle(0, 100, 101, 99, 100),
+              _candle(1, 100, 111, 99, 110),   # TP1 hit
+              _candle(2, 110, 111, 109, 110),
+              _candle(3, 110, 111, 109, 110)]  # time-stop window passes with TP1 already hit
+        ev = {"symbol": "BTCUSDT", "kind": "x", "direction": "long", "score": 50, "ts_ms": 0}
+        t = simulate_trade(ev, ks, 0, PLAN_LONG, max_hold=4, time_stop_candles=2)
+        self.assertNotEqual(t["exit_reason"], "time_stop")
+        self.assertEqual(t["tp_hits"], 1)
+
+    def test_entry_confirm_helper(self):
+        # signal candle idx0 swept high 101 (short); candles 1.. are confirmations
+        ks = [_candle(0, 100, 102, 100, 100.8),
+              _candle(1, 100.8, 101, 100, 100.5),   # closes back inside (<101): pass
+              _candle(2, 100.5, 101, 99, 100.4),    # also inside
+              _candle(3, 100.4, 100.6, 99, 100.3)]
+        self.assertEqual(apply_entry_confirm(ks, 0, 101.0, "short", 1), 2)
+        self.assertEqual(apply_entry_confirm(ks, 0, 101.0, "short", 2), 3)
+        ks[1] = _candle(1, 100.8, 102, 100, 101.5)  # closes back above level: fail
+        self.assertIsNone(apply_entry_confirm(ks, 0, 101.0, "short", 1))
+        # long mirror: close (100.5) must stay above a swept low of 101 -> fails
+        ks[1] = _candle(1, 100.8, 101, 97, 100.5)
+        self.assertIsNone(apply_entry_confirm(ks, 0, 101.0, "long", 1))
+        self.assertEqual(apply_entry_confirm(ks, 0, 100.0, "long", 1), 2)
+
+    def test_level_touches_feature_and_gate(self):
+        # prior highs all 101 -> swept level touched by 20 candles
+        ks = [{"ts_ms": i * 900_000, "open": 100.0, "high": 101.0, "low": 99.0,
+               "close": 100.0, "volume": 10.0} for i in range(30)]
+        ks[-1] = {"ts_ms": 29 * 900_000, "open": 100.5, "high": 102.0, "low": 100.0,
+                  "close": 100.8, "volume": 50.0}
+        sig = detect_sweep(ks, TH)
+        self.assertEqual(sig["features"]["level_touches"], 20)
+        self.assertIsNotNone(detect_sweep(ks, Thresholds(sweep_min_level_touches=3)))
+        # isolated high: only the max itself touches the level
+        ks2 = [{"ts_ms": i * 900_000, "open": 100.0, "high": 100.0, "low": 99.0,
+                "close": 100.0, "volume": 10.0} for i in range(30)]
+        ks2[28]["high"] = 101.0
+        ks2[-1].update({"high": 102.0, "low": 100.0, "close": 100.8})
+        sig2 = detect_sweep(ks2, TH)
+        self.assertIsNotNone(sig2)
+        self.assertEqual(sig2["features"]["level_touches"], 1)
+        self.assertIsNone(detect_sweep(ks2, Thresholds(sweep_min_level_touches=2)))
+
+    def test_trend_gate_ok(self):
+        self.assertTrue(trend_gate_ok("long", True, "with"))
+        self.assertFalse(trend_gate_ok("long", False, "with"))
+        self.assertTrue(trend_gate_ok("short", False, "with"))
+        self.assertFalse(trend_gate_ok("short", True, "with"))
+        self.assertTrue(trend_gate_ok("long", False, "against"))
+        self.assertTrue(trend_gate_ok("short", True, "against"))
+        self.assertTrue(trend_gate_ok("long", None, "with"))   # warmup passes
+        self.assertTrue(trend_gate_ok("long", True, None))
+        with self.assertRaises(ValueError):
+            trend_gate_ok("long", True, "bogus")
+
+    def test_ema_series(self):
+        out = ema_series([100.0, 110.0, 110.0], period=100)
+        self.assertEqual(out[0], 100.0)
+        self.assertGreater(out[1], 100.0)
+        self.assertGreater(out[2], out[1])
+
+    def test_find_retest_entry(self):
+        ks = [_candle(0, 100, 102, 100, 100.8),   # signal: swept high 101
+              _candle(1, 100.5, 100.9, 99, 100.2),
+              _candle(2, 100.2, 101.0, 99, 100.6),  # retests 101 -> entry candle 2
+              _candle(3, 100.6, 100.8, 99, 100.4)]
+        self.assertEqual(find_retest_entry(ks, 0, 101.0, "short", 4), 2)
+        self.assertIsNone(find_retest_entry(ks, 0, 101.0, "short", 1))  # window too short
+        self.assertIsNone(find_retest_entry(ks, 0, None, "short", 4))
+
+    def test_simulate_trade_entry_price_override(self):
+        ks = [_candle(0, 100, 102, 94, 101)]  # open 100 but limit entry at 95
+        ev = {"symbol": "BTCUSDT", "kind": "x", "direction": "long", "score": 50, "ts_ms": 0}
+        t = simulate_trade(ev, ks, 0, PLAN_LONG, max_hold=1, entry_price_override=95.0)
+        self.assertEqual(t["entry_price"], 95.0)
+        self.assertAlmostEqual(t["r_gross"], 0.6, places=3)  # timeout at close 101: (101-95)/10
+
+    def test_filter_disabled_kinds(self):
+        evs = [{"kind": "liquidity_sweep_low"}, {"kind": "fade_retail_long"},
+               {"kind": "liquidity_sweep_high"}]
+        out = filter_disabled_kinds(evs, ("liquidity_sweep_low",))
+        self.assertEqual([e["kind"] for e in out],
+                         ["fade_retail_long", "liquidity_sweep_high"])
+        self.assertEqual(filter_disabled_kinds(evs, None), evs)
+
+
+class TestLongSweepEvents(unittest.TestCase):
+    def test_windowed_sweeps_match_generate_events(self):
+        # deterministic pseudo-random walk with injected sweeps; the O(N)
+        # windowed scan (backtest_long / generate_events) must produce the
+        # same sweep events as brute-force full-history detect_sweep calls.
+        import random
+        rng = random.Random(42)
+        ks, px = [], 100.0
+        for i in range(600):
+            px *= 1 + rng.uniform(-0.004, 0.004)
+            ks.append({"ts_ms": i * 900_000, "open": px, "high": px * 1.001,
+                       "low": px * 0.999, "close": px, "volume": 10.0})
+        ks[100]["high"], ks[100]["close"] = 130.0, 101.0   # sweep of prior highs? (rejection)
+        ks[300]["low"], ks[300]["close"] = 70.0, 99.0      # sweep of prior lows (rejection)
+        th = Thresholds()
+        brute = []
+        for idx in range(len(ks)):
+            sig = detect_sweep(ks[:idx + 1], th)
+            if sig:
+                brute.append((ks[idx]["ts_ms"], sig["kind"], sig["direction"]))
+        windowed = [(e["ts_ms"], e["kind"], e["direction"]) for e in sweep_events("BTCUSDT", ks, th)]
+        gen = [(e["ts_ms"], e["kind"], e["direction"]) for e in generate_events("BTCUSDT", [], ks, th)
+               if e["kind"].startswith("liquidity_sweep")]
+        self.assertEqual(windowed, brute)
+        self.assertEqual(gen, brute)
 
 
 class TestEntryAlerts(unittest.TestCase):

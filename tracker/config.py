@@ -32,6 +32,21 @@ class Thresholds:
     # stop_mult=1.0) to restore the staged pool-target profile.
     stop_mult: float = 2.0
     high_winrate_mode: bool = True
+    # --- Strategy-improvement experiment (defaults preserve live behavior) ---
+    # Fade components that must ALL be present (score > 0) for a fade to fire.
+    # Empty = legacy behavior (any combination totalling >= 40 fires).
+    # Valid names: "crowd", "funding", "divergence", "taker".
+    fade_required_components: tuple[str, ...] = ()
+    # Sweep-v2 gates; 0 disables each gate independently.
+    # penetration is measured against ATR(14) of the candle window;
+    # rejection_strength is 0..1 in the trade direction (1 = close at the
+    # favourable extreme of the sweep candle).
+    sweep_v2_min_penetration_atr: float = 0.0
+    sweep_v2_min_rejection_strength: float = 0.0
+    # Minimum number of prior candles (within the sweep lookback) that touched
+    # the swept level within 0.15% (equal highs/lows = a real liquidity pool).
+    # 0 disables. The swept level itself always counts as 1 touch.
+    sweep_min_level_touches: int = 0
 
 
 @dataclass
@@ -78,6 +93,12 @@ class Config:
                 min_risk_pct=float(t.get("min_risk_pct", 1.0)),
                 stop_mult=float(t.get("stop_mult", 2.0)),
                 high_winrate_mode=bool(t.get("high_winrate_mode", True)),
+                fade_required_components=tuple(
+                    str(x).strip().lower() for x in t.get("fade_required_components", [])
+                ),
+                sweep_v2_min_penetration_atr=float(t.get("sweep_v2_min_penetration_atr", 0.0)),
+                sweep_v2_min_rejection_strength=float(t.get("sweep_v2_min_rejection_strength", 0.0)),
+                sweep_min_level_touches=int(t.get("sweep_min_level_touches", 0)),
             ),
             watch_addresses=list(hl.get("watch_addresses", [])),
             db_path=db_path,

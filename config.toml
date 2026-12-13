@@ -19,6 +19,12 @@ fade_confirm_sweep_hours = 2.0    # fade fires only if a same-direction sweep cl
 min_risk_pct = 1.0                # planner stop-distance floor (% of entry); keeps round-trip cost <= ~0.12R (0 disables)
 stop_mult = 2.0                   # widen the (floored) planner stop by this factor (1.0 disables)
 high_winrate_mode = true          # exits: 80% @ +0.4R, 20% @ +1.2R on the widened stop. false = staged pool targets (50/30/20)
+# Strategy-improvement experiment (defaults = current live behavior; backtest
+# CLI flags can override per-run without touching this file):
+fade_required_components = []     # e.g. ["crowd", "divergence", "taker"] = require ALL of those fade components > 0
+sweep_v2_min_penetration_atr = 0.0  # >0: sweep wick must penetrate prior level by at least this many ATRs
+sweep_v2_min_rejection_strength = 0.0  # >0: sweep close must reject with at least this strength (0..1)
+sweep_min_level_touches = 0             # >0: swept level must have been touched by at least this many prior candles (0.15% tolerance)
 
 [hyperliquid]
 # Optional: real whale wallets to track positions/fills for (public, no keys).

@@ -6,12 +6,37 @@ Archetype proxies (Binance futures/data):
   taker flow  = takerlongshortRatio (aggressive buy/sell vol)
 Fade logic: when retail is crowded AND top traders are not on the same side
 AND takers are not chasing, the crowded side is treated as exit liquidity.
+
+Experiment hooks (defaults preserve the original live behavior):
+- Every fade/sweep signal carries a ``features`` dict (component scores and
+  raw inputs) so backtest trades can be segmented by feature.
+- ``Thresholds.fade_required_components`` can require named fade components
+  to all be present; ``sweep_v2_min_*`` can gate sweeps on ATR-relative
+  penetration and rejection-close strength.
 """
 from __future__ import annotations
 
 import math
 
 from .config import Thresholds
+
+FADE_COMPONENTS = ("crowd", "funding", "divergence", "taker")
+
+
+def _atr14(klines: list[dict]) -> float | None:
+    """ATR(14) over the supplied window (last 15 candles), or None if short."""
+    if len(klines) < 15:
+        return None
+    trs = []
+    for prev, cur in zip(klines[-15:-1], klines[-14:]):
+        try:
+            tr = max(cur["high"] - cur["low"],
+                     abs(cur["high"] - prev["close"]),
+                     abs(cur["low"] - prev["close"]))
+        except (KeyError, TypeError):
+            return None
+        trs.append(tr)
+    return sum(trs) / len(trs) if trs else None
 
 
 def _crowding_score(ratio: float | None) -> tuple[float, str]:
@@ -78,23 +103,31 @@ def fade_scores(snap: dict, th: Thresholds) -> list[dict]:
     fund_pts, fund_side = _funding_score(funding, th.funding_extreme)
     div_pts, div_side = _divergence_score(retail, top_pos)
 
+    required = tuple(th.fade_required_components or ())
+    unknown = [c for c in required if c not in FADE_COMPONENTS]
+    if unknown:
+        raise ValueError(f"unknown fade_required_components: {unknown} (valid: {list(FADE_COMPONENTS)})")
+
     out = []
     for side, fade_dir in (("long", "short"), ("short", "long")):
         reasons: list[str] = []
-        total = 0.0
-        if crowd_side == side:
-            total += crowd_pts
+        components = {
+            "crowd": crowd_pts if crowd_side == side else 0.0,
+            "funding": fund_pts if fund_side == side else 0.0,
+            "divergence": div_pts if div_side == side else 0.0,
+            "taker": _taker_score(taker, side)[0],
+        }
+        total = sum(components.values())
+        if components["crowd"] > 0:
             reasons.append(f"retail crowded {side}: global L/S={retail:.2f}")
-        if fund_side == side:
-            total += fund_pts
+        if components["funding"] > 0:
             reasons.append(f"funding crowded {side}: {funding*100:.3f}%/8h")
-        if div_side == side:
-            total += div_pts
+        if components["divergence"] > 0:
             reasons.append(f"top traders diverge from retail: top-position L/S={top_pos:.2f} vs retail {retail:.2f}")
-        taker_pts, _ = _taker_score(taker, side)
-        if taker_pts > 0:
-            total += taker_pts
+        if components["taker"] > 0:
             reasons.append(f"taker flow fading the {side} crowd: buy/sell={taker:.2f}")
+        if required and not all(components[c] > 0 for c in required):
+            continue
         if total >= 40:  # minimum to be actionable noise
             out.append({
                 "kind": f"fade_retail_{side}",
@@ -102,6 +135,16 @@ def fade_scores(snap: dict, th: Thresholds) -> list[dict]:
                 "score": round(total, 1),
                 "reasons": reasons or [f"weak fade-{side} setup"],
                 "price_at_signal": snap.get("mark_price"),
+                "features": {
+                    "crowd_score": round(components["crowd"], 3),
+                    "funding_score": round(components["funding"], 3),
+                    "divergence_score": round(components["divergence"], 3),
+                    "taker_score": round(components["taker"], 3),
+                    "retail_long_short": retail,
+                    "top_position_ls": top_pos,
+                    "funding_rate": funding,
+                    "taker_ratio": taker,
+                },
             })
     return out
 
@@ -143,26 +186,68 @@ def detect_sweep(klines: list[dict], th: Thresholds) -> dict | None:
     prior_high = max(k["high"] for k in prior)
     prior_low = min(k["low"] for k in prior)
     pen = th.sweep_min_penetration_pct / 100.0
+    atr_val = _atr14(klines)
+    candle_range = last["high"] - last["low"]
+
+    def _features(level: float, penetration_abs: float, rejection: float, touches: int) -> dict:
+        return {
+            "swept_level": level,
+            "penetration_pct": round(penetration_abs / level * 100.0, 4) if level else None,
+            "penetration_atr": round(penetration_abs / atr_val, 4) if atr_val else None,
+            "rejection_strength": round(rejection, 4),
+            "atr_14": round(atr_val, 6) if atr_val else None,
+            "level_touches": touches,
+        }
+
+    def _v2_ok(feats: dict) -> bool:
+        if th.sweep_v2_min_penetration_atr > 0:
+            if feats["penetration_atr"] is None or feats["penetration_atr"] < th.sweep_v2_min_penetration_atr:
+                return False
+        if th.sweep_v2_min_rejection_strength > 0:
+            if feats["rejection_strength"] < th.sweep_v2_min_rejection_strength:
+                return False
+        if th.sweep_min_level_touches > 0 and feats["level_touches"] < th.sweep_min_level_touches:
+            return False
+        return True
+
+    def _v2_reason(feats: dict) -> list[str]:
+        if th.sweep_v2_min_penetration_atr <= 0 and th.sweep_v2_min_rejection_strength <= 0:
+            return []
+        return [f"sweep-v2: penetration={feats['penetration_atr']} ATR, "
+                f"rejection_strength={feats['rejection_strength']}"]
 
     # Sweep of highs: wick above, close below the prior high (rejection).
+    # Rejection strength for a short: 1 = closed at the candle low.
     if last["high"] > prior_high * (1 + pen) and last["close"] < prior_high:
-        return {
-            "kind": "liquidity_sweep_high",
-            "direction": "short",
-            "score": 70.0,
-            "reasons": [f"15m wick swept prior {n}-candle high {prior_high:.2f} (high {last['high']:.2f}) "
-                        f"and closed back below at {last['close']:.2f}"],
-            "price_at_signal": last["close"],
-        }
+        rejection = (last["high"] - last["close"]) / candle_range if candle_range > 0 else 0.0
+        touches = sum(1 for k in prior if k["high"] >= prior_high * 0.9985)
+        feats = _features(prior_high, last["high"] - prior_high, rejection, touches)
+        if _v2_ok(feats):
+            return {
+                "kind": "liquidity_sweep_high",
+                "direction": "short",
+                "score": 70.0,
+                "reasons": [f"15m wick swept prior {n}-candle high {prior_high:.2f} (high {last['high']:.2f}) "
+                            f"and closed back below at {last['close']:.2f}", *_v2_reason(feats)],
+                "price_at_signal": last["close"],
+                "features": feats,
+            }
+    # Sweep of lows: wick below, close above the prior low (rejection).
+    # Rejection strength for a long: 1 = closed at the candle high.
     if last["low"] < prior_low * (1 - pen) and last["close"] > prior_low:
-        return {
-            "kind": "liquidity_sweep_low",
-            "direction": "long",
-            "score": 70.0,
-            "reasons": [f"15m wick swept prior {n}-candle low {prior_low:.2f} (low {last['low']:.2f}) "
-                        f"and closed back above at {last['close']:.2f}"],
-            "price_at_signal": last["close"],
-        }
+        rejection = (last["close"] - last["low"]) / candle_range if candle_range > 0 else 0.0
+        touches = sum(1 for k in prior if k["low"] <= prior_low * 1.0015)
+        feats = _features(prior_low, prior_low - last["low"], rejection, touches)
+        if _v2_ok(feats):
+            return {
+                "kind": "liquidity_sweep_low",
+                "direction": "long",
+                "score": 70.0,
+                "reasons": [f"15m wick swept prior {n}-candle low {prior_low:.2f} (low {last['low']:.2f}) "
+                            f"and closed back above at {last['close']:.2f}", *_v2_reason(feats)],
+                "price_at_signal": last["close"],
+                "features": feats,
+            }
     return None
 
 
@@ -234,6 +319,7 @@ def evaluate(symbol: str, snapshots: list[dict], klines: list[dict], th: Thresho
             gap_h = (klines[-1]["ts_ms"] - recent[1]) / 3_600_000 if klines else 0.0
             s["reasons"] = [*s["reasons"],
                             f"confirmed: same-direction liquidity sweep {gap_h:.1f}h ago"]
+            s["features"] = {**s.get("features", {}), "sweep_age_hours": round(gap_h, 3)}
     for sig in fades:
         out.append({"ts_ms": ts, "symbol": symbol, **sig})
     flush = detect_oi_flush(snapshots, th)

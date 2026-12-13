@@ -130,7 +130,19 @@ pool-target exits (50/30/20).
 ```bash
 python -m tracker.backtest            # causal, writes backtest_results/{summary,trades.csv}
 python -m tracker.backtest --max-hold 96 --cost-pct 0.0006   # variants
+python -m tracker.backtest_long       # BTCUSDT 15m sweeps 2020-01-01..today (klines cached in data/)
 ```
+
+Long-history caveat: Binance `futures/data` (global/top L/S, taker ratio, OI)
+only serves ~30 days, so fade/OI components cannot be backtested to 2020 with
+free data (verified: 2020 requests return HTTP 400). `tracker.backtest_long`
+therefore backtests only the price-based component that trades standalone
+live — liquidity sweeps on closed 15m candles — over the full period Binance
+klines exist, reusing the same plan/exit/cost simulation. Run 2026-12-13
+(243,708 candles, 0 gaps): sweep-only BTC lost gross every year in both exit
+profiles (sequential high-winrate: 5,051 trades, 62.5% win, −384R net /
+−96R gross, PF 0.73; staged: PF 0.76) — standalone sweeps have no edge over
+2020-2026, costs or not. Full results in `backtest_results/btc_2020_2026/`.
 
 Method: signals generated causally from stored snapshots/klines (fade scoring
 on a forward-filled composite, sweeps on closed candles, confirmation gate as
@@ -156,6 +168,82 @@ sample size; paper-trade forward and re-run as history grows. Trend/EMA
 alignment gates, higher score thresholds (max fade score in calm-funding
 regimes is ~50), breakeven-after-TP1 and episode cooldowns were tested and
 rejected.
+
+### Improvement experiment — feature logging + ablation variants
+
+Backtest trades now carry per-trade features (`trades.csv`): fade component
+scores (`crowd/funding/divergence/taker_score`), raw positioning inputs,
+sweep features (`swept_level`, `penetration_pct`, `penetration_atr`,
+`rejection_strength`, `atr_14`), `sweep_age_hours`, `oi_change_pct`, plan
+`atr`/`risk_pct_of_entry`, plus outcome diagnostics `mae_r`, `mfe_r` and
+`time_to_tp1_candles`. Two opt-in signal variants are available **in
+backtests only by default** (live defaults in `config.toml` are unchanged:
+no required components, both Sweep-v2 gates at 0):
+
+- **Sweep v2** — `--sweep-v2-min-penetration-atr` / `--sweep-v2-min-rejection-strength`:
+  the wick must penetrate the prior level by at least X ATRs and the close
+  must reject with at least Y strength (0–1, 1 = close at the favourable
+  candle extreme for the trade direction).
+- **Mandatory fade components** — `--fade-require crowd,divergence,taker`:
+  a fade fires only if every listed component scores > 0 (instead of any
+  combination totalling ≥ 40).
+
+```bash
+# one run of each predefined variant + comparison.json (variant dirs under --out)
+python -m tracker.backtest --ablate --out backtest_results/ablation
+
+# or a single named variant:
+python -m tracker.backtest --fade-require crowd,divergence,taker \
+  --sweep-v2-min-penetration-atr 0.25 --sweep-v2-min-rejection-strength 0.5 \
+  --variant-name combined_v1 --out backtest_results/combined_v1
+
+# price-only component on long BTC history (fade/OI unavailable there):
+python -m tracker.backtest_long --sweep-v2-min-penetration-atr 0.25 \
+  --sweep-v2-min-rejection-strength 0.5 --variant-name sweep_v2 \
+  --out backtest_results/btc_sweep_v2
+```
+
+Compare variants on the **sequential** (one-position-per-symbol) view: net
+PF, expectancy, max drawdown and signal count versus baseline. Variant
+values above are initial hypotheses, not tuned optima — do not promote a
+variant to live defaults (`config.toml [thresholds]`) unless it also holds
+up out-of-sample / in forward paper trading.
+
+#### Experiment 2 results (2026-12-13, `tracker/experiments.py`)
+
+~60 one-variable and combination variants were run on both stored recent
+history (full strategy) and long BTC 15m history (sweep component):
+confirmation-candle entries, retest-limit entries, time-stops (8–24
+candles), disabling standalone sweeps / sweep-low / sweep-high, stop-width
+grids (`stop_mult` 1–10, `min_risk_pct` 0.5–3), staged vs high-winrate
+exits, max-hold 24/96, penetration/lookback grids, pool-touch gates
+(`sweep_min_level_touches`), and EMA100 trend gates (`trend_with` /
+`trend_against`). Full table: `backtest_results/experiment2/results.json`
+(regenerate with `python -m tracker.experiments`).
+
+Findings (sequential view):
+
+- **Nothing was net-profitable on both samples.** The best long-history
+  candidate, trend-with + `stop_mult=5`, reached PF 0.89 / −28R net with
+  gross ≈ +13R over 1,759 trades — i.e. roughly breakeven before the 0.12%
+  round-trip cost, not an edge.
+- The only net-profitable cell anywhere was recent-only:
+  `disable_sweep_low + staged + stop_mult=3` (PF 1.19, +24R, 480 trades)
+  on the recent downtrend-heavy sample — but the same variant scored
+  PF 0.77 / −172R on long BTC history. That is a regime bet, not a robust
+  improvement, and was **not promoted**.
+- Wider stops consistently helped long history (baseline PF 0.73 →
+  0.81–0.89) yet hurt the recent sample; direction disabling helped one
+  sample and hurt the other. Confirmation entries and time-stops never
+  helped. Retest entries improved gross expectancy on both samples
+  (long gross −96R → −45R) without reaching net profitability.
+- With ~60 variants searched, the best cells are expected to be inflated
+  by selection bias. **No Experiment-2 variant was promoted to live
+  defaults** (`config.toml` remains at the baseline settings). The honest
+  next step is forward paper-trading the two competing candidates
+  (trend-with + wide stop vs the recent disable-sweep-low combo) — or
+  adding genuinely new information (e.g. order-book/liquidation data) —
+  rather than mining this signal family further.
 
 ## Layout
 
