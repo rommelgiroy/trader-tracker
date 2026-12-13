@@ -1,0 +1,29 @@
+/* Design tokens — see frontend/DESIGN.md. Flat surfaces, hairline borders.
+   No gradients, no glow, no glass. Semantic color always means direction. */
+:root {
+  --bg-0: #0b0d10;
+  --bg-1: #101318;
+  --bg-2: #161b22;
+  --bg-3: #1d242f;
+  --line: #222a35;
+  --line-strong: #2e3947;
+
+  --text-1: #e6edf3;
+  --text-2: #9aa7b4;
+  --text-3: #5f6b7a;
+
+  --accent: #6ea8fe;
+  --up: #3fb68b;
+  --down: #e5534b;
+  --warn: #d29922;
+  --pool-buy: #e8944a;
+  --pool-sell: #5ea8ff;
+
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px;
+  --r-sm: 4px; --r-md: 6px; --r-lg: 8px;
+  --shadow-menu: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --ease: 120ms ease-out;
+
+  --font-ui: "IBM Plex Sans", -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}

@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+.streamlit/
+frontend/node_modules/
+frontend/dist/

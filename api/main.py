@@ -1,0 +1,410 @@
+"""FastAPI backend for the Trader Tracker web app.
+
+Read/write JSON API over the existing SQLite store + signal engine + trade
+planner. The REST collector (tracker.collector) remains the ingest process;
+this API only reads (and saves trade plans). Serves the built frontend from
+frontend/dist when present.
+
+Run:  uvicorn api.main:app --port 8000
+Dev:  frontend runs on Vite :5173 and proxies /api here.
+"""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from tracker.clients import BinanceClient
+from tracker.config import Config
+from tracker.db import Store
+from tracker.collector import FIELD_BUILDERS, merge_shaped, shape_rows
+from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools
+from tracker.signals import evaluate, latest_composite
+from tracker.tradeplan import generate_trade_plan
+
+CFG = Config.load()
+STORE = Store(CFG.db_path)
+BINANCE = BinanceClient()
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIST = ROOT / "frontend" / "dist"
+
+# The original majors universe — shown without untrack affordances in the UI
+# (the API still allows untracking them for power users via config).
+CORE_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
+                "BNBUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "NEARUSDT"]
+
+app = FastAPI(title="Trader Tracker API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_live_cache: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _check_symbol(symbol: str) -> str:
+    if symbol not in CFG.symbols:
+        raise HTTPException(404, f"unknown symbol {symbol}; configured: {CFG.symbols}")
+    return symbol
+
+
+_SYMBOL_RE = re.compile(r"^[^\s/?&=#%]+USDT$")
+
+
+def _validate_symbol(symbol: str) -> str:
+    """Any Binance USDT perp symbol is viewable; tracked ones use stored
+    history, others are fetched live on demand."""
+    if not _SYMBOL_RE.match(symbol):
+        raise HTTPException(404, f"invalid symbol {symbol!r}")
+    return symbol
+
+
+def _set_cached_tracked(symbol: str, tracked: bool):
+    """Flip the tracked flag on cached live payloads (instead of dropping them,
+    which would force a slow re-fetch) and invalidate the movers cache so
+    gainer/loser tracked flags reflect the change immediately."""
+    for k, (_ts, payload) in list(_live_cache.items()):
+        if isinstance(k, tuple) and k[0] == symbol and isinstance(payload, dict):
+            payload["tracked"] = tracked
+    _live_cache.pop("__movers__", None)
+
+
+def _fetch_live_snapshots(symbol: str, limit: int = 288) -> list[dict]:
+    shaped = {}
+    for name, (method, _) in FIELD_BUILDERS.items():
+        try:
+            shaped[name] = shape_rows(name, getattr(BINANCE, method)(symbol, period=CFG.snapshot_period, limit=limit))
+        except Exception:  # noqa: BLE001 - endpoint may lag/be empty for exotic symbols
+            shaped[name] = []
+    rows = merge_shaped(shaped)
+    if rows:
+        try:
+            px = BINANCE.premium_index(symbol)
+            rows[-1]["mark_price"] = float(px["markPrice"])
+            rows[-1]["funding_rate"] = float(px["lastFundingRate"])
+        except Exception:  # noqa: BLE001
+            pass
+    return rows
+
+
+def _fetch_live_klines(symbol: str, limit: int = 300) -> list[dict]:
+    return BINANCE.klines(symbol, CFG.kline_interval, limit=limit)
+
+
+def _symbol_data(symbol: str, snaps_limit: int = 288, klines_limit: int = 300) -> dict:
+    """Stored history for tracked symbols; live Binance fetch as fallback /
+    for untracked symbols (gainers & losers from the movers board).
+    Live results are cached 30s — without this, every 20s UI poll re-fetches
+    7 Binance endpoints (~1-3s) and symbol switches feel stuck."""
+    tracked = symbol in CFG.symbols
+    snaps = STORE.snapshots(symbol, limit=snaps_limit) if tracked else []
+    ks = STORE.klines(symbol, CFG.kline_interval, limit=klines_limit) if tracked else []
+    if snaps and ks:
+        latest = latest_composite(snaps)
+        sigs = evaluate(symbol, snaps, ks[:-1] if len(ks) > 1 else ks, CFG.thresholds)
+        return {"tracked": tracked, "core": symbol in CORE_SYMBOLS, "latest": latest,
+                "snapshots": snaps, "klines": ks, "signals": sigs}
+
+    cache_key = (symbol, snaps_limit, klines_limit)
+    hit = _live_cache.get(cache_key)  # type: ignore[arg-type]
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
+
+    if not snaps:
+        try:
+            snaps = _fetch_live_snapshots(symbol, limit=min(snaps_limit, 500))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(404, f"symbol {symbol} not found on Binance: {e}")
+    if not ks:
+        try:
+            ks = _fetch_live_klines(symbol, limit=klines_limit)
+        except Exception:
+            ks = []
+    if not snaps and not ks:
+        raise HTTPException(404, f"symbol {symbol} not found on Binance")
+    latest = latest_composite(snaps) if snaps else {}
+    if not latest.get("mark_price") and ks:
+        latest["mark_price"] = ks[-1]["close"]
+    sigs = evaluate(symbol, snaps, ks[:-1] if len(ks) > 1 else ks, CFG.thresholds) if snaps else []
+    payload = {"tracked": tracked, "core": symbol in CORE_SYMBOLS, "latest": latest,
+               "snapshots": snaps, "klines": ks, "signals": sigs}
+    _live_cache[cache_key] = (time.time(), payload)  # type: ignore[assignment]
+    return payload
+
+
+def _live_signals(symbol: str) -> list[dict]:
+    snaps = STORE.snapshots(symbol, limit=600)
+    ks = STORE.klines(symbol, CFG.kline_interval, limit=300)
+    return evaluate(symbol, snaps, ks[:-1] if len(ks) > 1 else ks, CFG.thresholds)
+
+
+def _latest_venue(symbol: str) -> list[dict]:
+    return STORE.query(
+        "SELECT venue, mark_price, funding_rate, open_interest, oi_value_usd, MAX(ts_ms) AS ts_ms "
+        "FROM venue_snapshots WHERE symbol=? GROUP BY venue", (symbol,))
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "counts": STORE.counts(), "symbols": CFG.symbols,
+            "large_trade_usd": CFG.large_trade_usd}
+
+
+@app.get("/api/overview")
+def overview():
+    rows = []
+    for sym in CFG.symbols:
+        snap = latest_composite(STORE.snapshots(sym, limit=50))
+        if not snap:
+            continue
+        sigs = _live_signals(sym)
+        fade = max([s["score"] for s in sigs if s["kind"].startswith("fade_retail")], default=0)
+        ks = STORE.klines(sym, CFG.kline_interval, limit=200)
+        chg24 = None
+        if len(ks) >= 97 and ks[-97]["close"]:
+            chg24 = round((ks[-1]["close"] - ks[-97]["close"]) / ks[-97]["close"] * 100, 2)
+        qv24 = round(sum(k["close"] * k["volume"] for k in ks[-96:]), 2) if ks else None
+        rows.append({**snap, "symbol": sym, "fade_score": fade, "signals": sigs,
+                     "price_change_24h_pct": chg24, "quote_volume_24h_usd": qv24,
+                     "venues": _latest_venue(sym)})
+    return {"symbols": rows, "counts": STORE.counts()}
+
+
+@app.get("/api/symbols/{symbol}/deepdive")
+def deepdive(symbol: str, snaps_limit: int = Query(288, ge=10, le=2000),
+             klines_limit: int = Query(300, ge=10, le=1000)):
+    _validate_symbol(symbol)
+    d = _symbol_data(symbol, snaps_limit, klines_limit)
+    return {
+        "symbol": symbol,
+        "tracked": d["tracked"],
+        "core": d["core"],
+        "latest": d["latest"],
+        "snapshots": d["snapshots"],
+        "klines": d["klines"],
+        "signals": d["signals"],
+        "venues": _latest_venue(symbol),
+    }
+
+
+@app.post("/api/symbols/{symbol}/track")
+def track_symbol(symbol: str):
+    """Add a symbol to the tracked universe (config.toml). The collector
+    hot-reloads its symbol list each cycle, so no restart is needed."""
+    _validate_symbol(symbol)
+    if symbol in CFG.symbols:
+        return {"symbol": symbol, "tracked": True, "already": True}
+    try:
+        BINANCE.premium_index(symbol)  # must exist on Binance USD-M
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(404, f"symbol {symbol} not found on Binance: {e}")
+    cfg_path = ROOT / "config.toml"
+    text = cfg_path.read_text()
+    m = re.search(r"symbols\s*=\s*\[([^\]]*)\]", text)
+    if not m:
+        raise HTTPException(500, "could not locate symbols list in config.toml")
+    current = re.findall(r'"([^"]+)"', m.group(1))
+    if symbol not in current:
+        current.append(symbol)
+    new_line = "symbols = [" + ", ".join(f'"{s}"' for s in current) + "]"
+    cfg_path.write_text(text[:m.start()] + new_line + text[m.end():])
+    CFG.symbols.append(symbol)
+    _set_cached_tracked(symbol, True)
+    return {"symbol": symbol, "tracked": True, "already": False, "symbols": CFG.symbols}
+
+
+@app.post("/api/symbols/{symbol}/untrack")
+def untrack_symbol(symbol: str):
+    """Remove a symbol from the tracked universe (config.toml). The collector
+    hot-reloads its symbol list each cycle, so no restart is needed. Stored
+    history in the DB is kept; the coin remains viewable via live data."""
+    _validate_symbol(symbol)
+    if symbol not in CFG.symbols:
+        return {"symbol": symbol, "tracked": False, "already": True, "symbols": CFG.symbols}
+    if len(CFG.symbols) <= 1:
+        raise HTTPException(400, "cannot untrack the last remaining symbol")
+    cfg_path = ROOT / "config.toml"
+    text = cfg_path.read_text()
+    m = re.search(r"symbols\s*=\s*\[([^\]]*)\]", text)
+    if not m:
+        raise HTTPException(500, "could not locate symbols list in config.toml")
+    current = [s for s in re.findall(r'"([^"]+)"', m.group(1)) if s != symbol]
+    new_line = "symbols = [" + ", ".join(f'"{s}"' for s in current) + "]"
+    cfg_path.write_text(text[:m.start()] + new_line + text[m.end():])
+    CFG.symbols.remove(symbol)
+    _set_cached_tracked(symbol, False)
+    return {"symbol": symbol, "tracked": False, "already": False, "symbols": CFG.symbols}
+
+
+@app.get("/api/whales")
+def whales(symbol: str | None = None, live_limit: int = Query(500, ge=50, le=1000)):
+    sym = symbol or CFG.symbols[0]
+    _validate_symbol(sym)
+    # live largest trades (cached 45s in-process)
+    now = time.time()
+    hit = _live_cache.get(sym)
+    if hit and now - hit[0] < 45:
+        live = hit[1]
+    else:
+        try:
+            trades = BINANCE.agg_trades(sym, limit=live_limit)
+            trades.sort(key=lambda t: -t["notional_usd"])
+            live = trades[:25]
+            _live_cache[sym] = (now, live)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"Binance aggTrades fetch failed: {e}")
+    stored = STORE.query("SELECT * FROM large_trades ORDER BY ts_ms DESC LIMIT 200")
+    liqs = STORE.query("SELECT * FROM liquidations ORDER BY ts_ms DESC LIMIT 200")
+    long_liq = sum(r["notional_usd"] or 0 for r in liqs if r.get("side") == "SELL")
+    short_liq = sum(r["notional_usd"] or 0 for r in liqs if r.get("side") == "BUY")
+    hl_positions = STORE.query("SELECT * FROM hl_positions ORDER BY ts_ms DESC LIMIT 100")
+    hl_latest = STORE.query(
+        "SELECT symbol, mark_price, funding_rate, open_interest, oi_value_usd, MAX(ts_ms) AS ts_ms "
+        "FROM venue_snapshots WHERE venue='hyperliquid' GROUP BY symbol ORDER BY symbol")
+    ws_health = STORE.query(
+        "SELECT source, ok, detail, ts_ms FROM collector_health "
+        "WHERE source IN ('binance_ws_liquidations','bybit_ws_liquidations') ORDER BY ts_ms DESC LIMIT 4")
+    return {
+        "symbol": sym,
+        "live_largest": live,
+        "stored_large_trades": stored,
+        "liquidations": liqs,
+        "liquidation_totals": {"long_liquidated_usd": long_liq, "short_liquidated_usd": short_liq,
+                               "count": STORE.counts()["liquidations"]},
+        "hl_positions": hl_positions,
+        "hl_latest": hl_latest,
+        "ws_health": ws_health,
+        "threshold_usd": CFG.large_trade_usd,
+    }
+
+
+@app.get("/api/market-movers")
+def market_movers():
+    """Top 10 gainers / losers by 24h % across all Binance USDT perps (cached 30s)."""
+    now = time.time()
+    hit = _live_cache.get("__movers__")
+    if hit and now - hit[0] < 30:
+        return hit[1]
+    try:
+        rows = [r for r in BINANCE.ticker_24hr()
+                if r["symbol"].endswith("USDT")
+                and not any(x in r["symbol"] for x in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT"))]
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Binance ticker fetch failed: {e}")
+    tracked = set(CFG.symbols)
+    for r in rows:
+        r["tracked"] = r["symbol"] in tracked
+    gainers = sorted(rows, key=lambda r: -r["price_change_pct"])[:10]
+    losers = sorted(rows, key=lambda r: r["price_change_pct"])[:10]
+    payload = {"gainers": gainers, "losers": losers, "tracked_symbols": CFG.symbols,
+               "core_symbols": CORE_SYMBOLS, "updated_ts": int(now * 1000)}
+    _live_cache["__movers__"] = (now, payload)
+    return payload
+
+
+@app.get("/api/signals")
+def signals(limit: int = Query(300, ge=1, le=1000)):
+    rows = STORE.query("SELECT * FROM signals ORDER BY ts_ms DESC LIMIT ?", (limit,))
+    out = []
+    for s in rows:
+        fwd = None
+        nxt = STORE.query(
+            "SELECT close FROM klines WHERE symbol=? AND interval=? AND ts_ms>=? ORDER BY ts_ms LIMIT 1",
+            (s["symbol"], CFG.kline_interval, s["ts_ms"]))
+        if nxt and s.get("price_at_signal"):
+            fwd = round((nxt[0]["close"] - s["price_at_signal"]) / s["price_at_signal"] * 100, 2)
+        import json as _json
+        out.append({**s, "reasons": _json.loads(s["reasons_json"]), "next_close": nxt[0]["close"] if nxt else None,
+                    "fwd_move_pct": fwd})
+    return {"signals": out}
+
+
+@app.get("/api/liquidity/{symbol}")
+def liquidity(symbol: str):
+    _validate_symbol(symbol)
+    d = _symbol_data(symbol, snaps_limit=50, klines_limit=500)
+    ks = d["klines"]
+    snap = d["latest"]
+    pools = liquidity_pools(ks)
+    last = snap.get("mark_price") or (ks[-1]["close"] if ks else None)
+    for p in pools:
+        p["side_label"] = "buy-side (above highs)" if p["kind"] == "high" else "sell-side (below lows)"
+        p["dist_pct"] = round((p["price"] - last) / last * 100, 2) if last else None
+    clusters = estimate_liquidation_clusters(ks, snap.get("open_interest"))
+    return {"symbol": symbol, "last_price": last, "pools": pools, "clusters": clusters}
+
+
+class TradePlanRequest(BaseModel):
+    symbol: str
+    direction: str  # long | short
+    entry_price: float | None = None
+    account_size: float = 10_000.0
+    risk_pct: float = 1.0
+    source: str = "manual"
+    signal_kind: str | None = None
+    score: float | None = None
+
+
+@app.post("/api/trade-plan")
+def trade_plan(req: TradePlanRequest):
+    _validate_symbol(req.symbol)
+    if req.direction not in ("long", "short"):
+        raise HTTPException(422, "direction must be long or short")
+    ks = STORE.klines(req.symbol, CFG.kline_interval, limit=300)
+    if not ks:
+        try:
+            ks = _fetch_live_klines(req.symbol, limit=300)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(404, f"symbol {req.symbol} not found on Binance: {e}")
+    ks_closed = ks[:-1] if len(ks) > 1 else ks
+    entry = req.entry_price
+    if entry is None:
+        snap = latest_composite(STORE.snapshots(req.symbol, limit=50))
+        entry = snap.get("mark_price") or (ks[-1]["close"] if ks else None)
+        if not entry:
+            try:
+                entry = float(BINANCE.premium_index(req.symbol)["markPrice"])
+            except Exception:
+                entry = None
+    if not entry:
+        raise HTTPException(409, "no price data for symbol yet; run the collector")
+    plan = generate_trade_plan(
+        symbol=req.symbol, direction=req.direction, entry_price=float(entry), klines=ks_closed,
+        account_size=req.account_size, risk_pct=req.risk_pct, source=req.source,
+        signal_kind=req.signal_kind, score=req.score)
+    plan["klines"] = ks_closed[-120:]
+    return plan
+
+
+@app.post("/api/trade-plans")
+def save_trade_plan(req: TradePlanRequest):
+    plan = trade_plan(req)
+    pid = STORE.save_trade_plan(plan)
+    return {"id": pid, "plan": plan}
+
+
+@app.get("/api/trade-plans")
+def list_trade_plans(limit: int = Query(20, ge=1, le=100)):
+    return {"plans": STORE.recent_trade_plans(limit)}
+
+
+@app.get("/api/collector-health")
+def collector_health():
+    grouped = STORE.query(
+        "SELECT source, MAX(ts_ms) AS last_ts, SUM(ok) AS ok_count, COUNT(*) AS n, "
+        "(SELECT ok FROM collector_health h2 WHERE h2.source=collector_health.source ORDER BY ts_ms DESC LIMIT 1) AS latest_ok "
+        "FROM collector_health GROUP BY source ORDER BY source")
+    errors = STORE.query("SELECT * FROM collector_health WHERE ok=0 ORDER BY ts_ms DESC LIMIT 20")
+    return {"sources": grouped, "recent_errors": errors, "counts": STORE.counts(),
+            "symbols": CFG.symbols, "db_path": str(CFG.db_path)}
+
+
+if FRONTEND_DIST.exists():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")

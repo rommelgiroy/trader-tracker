@@ -1,0 +1,25 @@
+[collector]
+# Symbols are Binance USD-M perpetual symbols. Hyperliquid coin = symbol minus trailing "USDT".
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "NEARUSDT", "HYPEUSDT", "ICNTUSDT"]
+poll_seconds = 60                 # live loop interval
+snapshot_period = "5m"            # Binance futures/data period
+kline_interval = "15m"
+backfill_days = 7                 # history pulled on first --backfill (Binance hist endpoints serve ~30d max)
+large_trade_usd = 250000        # aggTrade notional flagged as whale-sized (adaptive median rule also applies, see collector.flag_whale_trades)
+
+[thresholds]
+# Fade-retail scoring (see tracker/signals.py). Funding is per-8h fraction (0.0005 = 0.05%).
+retail_extreme_long = 1.8         # global L/S above this = crowd long
+retail_extreme_short = 0.56       # below this = crowd short
+funding_extreme = 0.0005
+oi_flush_pct_4h = 15.0            # OI drop % over ~4h that counts as a forced unwind
+sweep_lookback_candles = 20       # prior candles a sweep is measured against
+sweep_min_penetration_pct = 0.05  # wick must exceed prior high/low by at least this %
+
+[hyperliquid]
+# Optional: real whale wallets to track positions/fills for (public, no keys).
+# Leave empty for market-wide Hyperliquid OI/funding only.
+watch_addresses = []
+
+[storage]
+db_path = "data/tracker.db"

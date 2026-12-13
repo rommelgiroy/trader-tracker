@@ -1,0 +1,142 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+export interface Signal {
+  ts_ms: number; symbol: string; kind: string; direction: string;
+  score: number; reasons: string[]; price_at_signal?: number | null;
+}
+export interface Snapshot {
+  ts_ms: number; symbol?: string;
+  mark_price?: number | null; funding_rate?: number | null;
+  open_interest?: number | null; oi_value_usd?: number | null;
+  retail_long_short?: number | null; retail_long_pct?: number | null;
+  top_account_ls?: number | null; top_position_ls?: number | null;
+  taker_buy_vol?: number | null; taker_sell_vol?: number | null; taker_ratio?: number | null;
+  [k: string]: unknown;
+}
+export interface Kline { ts_ms: number; open: number; high: number; low: number; close: number; volume: number; }
+export interface OverviewRow extends Snapshot {
+  symbol: string; fade_score: number; signals: Signal[];
+  venues?: VenueSnap[];
+  price_change_24h_pct?: number | null; quote_volume_24h_usd?: number | null;
+}
+export interface VenueSnap { venue: string; mark_price?: number | null; funding_rate?: number | null; open_interest?: number | null; oi_value_usd?: number | null; ts_ms?: number | null; }
+export interface TradePlan {
+  symbol: string; direction: string; source: string; signal_kind?: string | null; score?: number | null;
+  entry_price: number; entry_zone: [number, number]; stop_loss: number; risk_distance: number; atr: number;
+  take_profits: { price: number; dist: number; label: string; r_multiple: number; pct_from_entry: number; exit_pct: number }[];
+  account_size: number; risk_pct: number; risk_amount: number; qty: number; notional_usd: number;
+  invalidation: string; reasons: string[]; klines?: Kline[];
+}
+export interface Pool { kind: string; price: number; touches: number; strength: number; last_ts_ms: number; first_ts_ms?: number; volume?: number; side_label?: string; dist_pct?: number | null; }
+export interface Cluster { price: number; est_open_interest: number; pct_from_last: number; side: string; }
+
+async function getJson<T>(path: string): Promise<T> {
+  const res = await fetch(path, { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json())?.detail ?? detail; } catch { /* keep statusText */ }
+    throw new Error(`${res.status} — ${detail}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json())?.detail ?? detail; } catch { /* keep statusText */ }
+    throw new Error(`${res.status} — ${detail}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  overview: () => getJson<{ symbols: OverviewRow[]; counts: Record<string, number> }>("/api/overview"),
+  deepdive: (symbol: string) =>
+    getJson<{ symbol: string; tracked?: boolean; core?: boolean; latest: Snapshot; snapshots: Snapshot[]; klines: Kline[]; signals: Signal[]; venues: VenueSnap[] }>(
+      `/api/symbols/${encodeURIComponent(symbol)}/deepdive`),
+  liquidity: (symbol: string) =>
+    getJson<{ symbol: string; last_price: number | null; pools: Pool[]; clusters: Cluster[] }>(`/api/liquidity/${encodeURIComponent(symbol)}`),
+  marketMovers: () =>
+    getJson<{ gainers: MarketMover[]; losers: MarketMover[]; tracked_symbols: string[]; core_symbols: string[]; updated_ts: number }>("/api/market-movers"),
+  whales: (symbol: string) => getJson<WhalesData>(`/api/whales?symbol=${symbol}`),
+  signals: () => getJson<{ signals: SignalLogRow[] }>("/api/signals"),
+  health: () => getJson<HealthData>("/api/collector-health"),
+  createPlan: (body: PlanRequest) => postJson<TradePlan>("/api/trade-plan", body),
+  trackSymbol: (symbol: string) =>
+    postJson<{ symbol: string; tracked: boolean; already: boolean }>(`/api/symbols/${encodeURIComponent(symbol)}/track`, {}),
+  untrackSymbol: (symbol: string) =>
+    postJson<{ symbol: string; tracked: boolean; already: boolean }>(`/api/symbols/${encodeURIComponent(symbol)}/untrack`, {}),
+  savePlan: (body: PlanRequest) => postJson<{ id: number; plan: TradePlan }>("/api/trade-plans", body),
+  listPlans: () => getJson<{ plans: SavedPlan[] }>("/api/trade-plans"),
+};
+
+export interface PlanRequest {
+  symbol: string; direction: string; account_size: number; risk_pct: number;
+  source: string; signal_kind?: string | null; score?: number | null;
+}
+export interface WhalesData {
+  symbol: string;
+  live_largest: Array<{ ts_ms: number; price: number; qty: number; notional_usd: number; is_buyer_maker: boolean }>;
+  stored_large_trades: Array<Record<string, unknown>>;
+  liquidations: Array<Record<string, unknown>>;
+  liquidation_totals: { long_liquidated_usd: number; short_liquidated_usd: number; count: number };
+  hl_positions: Array<Record<string, unknown>>;
+  hl_latest: Array<Record<string, unknown>>;
+  ws_health: Array<{ source: string; ok: number; detail?: string | null; ts_ms: number }>;
+  threshold_usd: number;
+}
+export interface SignalLogRow extends Signal { next_close?: number | null; fwd_move_pct?: number | null; }
+export interface MarketMover { symbol: string; last_price: number; price_change_pct: number; quote_volume_usd: number; tracked: boolean; }
+export interface SavedPlan {
+  id: number; ts_ms: number; symbol: string; direction: string; signal_kind?: string | null; score?: number | null;
+  entry_price: number; stop_loss: number; tp1?: number | null; tp2?: number | null; tp3?: number | null;
+  qty?: number | null; notional_usd?: number | null;
+}
+export interface HealthData {
+  sources: Array<{ source: string; last_ts: number; ok_count: number; n: number; latest_ok?: number }>;
+  recent_errors: Array<Record<string, unknown>>;
+  counts: Record<string, number>; symbols: string[]; db_path: string;
+}
+
+interface PollState<T> { data: T | null; error: string | null; loading: boolean; updatedAt: number | null; refetch: () => void; setData: React.Dispatch<React.SetStateAction<T | null>>; }
+
+/** Polling hook: fetches now, then every intervalMs; also refetches on the
+ *  global "tt-refresh" window event (header Refresh button). */
+export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, deps: unknown[] = []): PollState<T> {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const fnRef = useRef(fetcher);
+  fnRef.current = fetcher;
+  const pendingRef = useRef(false);
+
+  const refetch = useCallback(() => {
+    if (pendingRef.current) return () => {}; // skip overlapping polls (slow live fetches)
+    pendingRef.current = true;
+    let cancelled = false;
+    fnRef.current()
+      .then((d) => { if (!cancelled) { setData(d); setError(null); setLoading(false); setUpdatedAt(Date.now()); } })
+      .catch((e: unknown) => { if (!cancelled) { setError(e instanceof Error ? e.message : String(e)); setLoading(false); } })
+      .finally(() => { pendingRef.current = false; });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    setLoading(true);
+    const cancel = refetch();
+    const id = window.setInterval(refetch, intervalMs);
+    const onRefresh = () => refetch();
+    window.addEventListener("tt-refresh", onRefresh);
+    return () => { cancel(); window.clearInterval(id); window.removeEventListener("tt-refresh", onRefresh); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [intervalMs, ...deps]);
+
+  return { data, error, loading, updatedAt, refetch, setData };
+}
+
+export const triggerRefresh = () => window.dispatchEvent(new Event("tt-refresh"));
