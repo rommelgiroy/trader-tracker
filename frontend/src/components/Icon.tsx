@@ -18,12 +18,22 @@ export const CrosshairIcon = ({ size = 16 }: IconProps) => (
   <svg {...base(size)}><circle cx="12" cy="12" r="8" /><path d="M12 2v4M12 18v4M2 12h4M18 12h4" /></svg>
 );
 
-export const WavesIcon = ({ size = 16 }: IconProps) => (
-  <svg {...base(size)}><path d="M2 8c2.7 0 2.7 2.4 5.4 2.4S10.1 8 12.8 8s2.7 2.4 5.4 2.4S20.9 8 22 8" /><path d="M2 13.5c2.7 0 2.7 2.4 5.4 2.4s2.7-2.4 5.4-2.4 2.7 2.4 5.4 2.4 2.7-2.4 3.8-2.4" /></svg>
+export const BookIcon = ({ size = 16 }: IconProps) => (
+  <svg {...base(size)}><path d="M5 3v18M19 3v18" /><path d="M5 7h6M5 11h4M5 15h7M19 8h-5M19 12h-7M19 16h-4" /></svg>
 );
 
-export const LayersIcon = ({ size = 16 }: IconProps) => (
-  <svg {...base(size)}><path d="M12 3 21 8l-9 5-9-5 9-5Z" /><path d="M3 13.5 12 18.5l9-5" /></svg>
+export const HeatIcon = ({ size = 16 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="3.5" y="3.5" width="5" height="5" />
+    <rect x="9.5" y="3.5" width="5" height="5" fill="currentColor" stroke="none" opacity="0.45" />
+    <rect x="15.5" y="3.5" width="5" height="5" />
+    <rect x="3.5" y="9.5" width="5" height="5" fill="currentColor" stroke="none" opacity="0.75" />
+    <rect x="9.5" y="9.5" width="5" height="5" fill="currentColor" stroke="none" />
+    <rect x="15.5" y="9.5" width="5" height="5" fill="currentColor" stroke="none" opacity="0.3" />
+    <rect x="3.5" y="15.5" width="5" height="5" />
+    <rect x="9.5" y="15.5" width="5" height="5" fill="currentColor" stroke="none" opacity="0.55" />
+    <rect x="15.5" y="15.5" width="5" height="5" />
+  </svg>
 );
 
 export const ActivityIcon = ({ size = 16 }: IconProps) => (

@@ -13,7 +13,7 @@ interface Props {
 
 export default function DeepDive({ symbol, planSignal, trackedSymbols }: Props) {
   const { data, error, loading, refetch } = usePoll(() => api.deepdive(symbol), 20_000, [symbol]);
-  const liq = usePoll(() => api.liquidity(symbol), 60_000, [symbol]);
+  const liq = usePoll(() => api.liquidityPools(symbol), 60_000, [symbol]);
   const [added, setAdded] = useState(false);
   const [removed, setRemoved] = useState(false);
   const [tracking, setTracking] = useState(false);

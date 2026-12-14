@@ -24,8 +24,10 @@ maker behind an account. So traders are labeled **by behavior**:
 | Real whale wallets | **Hyperliquid** is transparent: add public addresses to `watch_addresses` in `config.toml` and their positions are tracked directly |
 
 True liquidation price levels are **not published** anywhere free. The Liquidity
-Map's liquidation clusters are an explicit *estimate* (OI distributed across the
-recent range by volume) — labeled as such in the UI.
+Heatmap is an explicit CoinGlass-style *estimate*: trades are assumed to open
+leveraged positions liquidating near entry×(1−1/L) (longs) / ×(1+1/L) (shorts);
+heat accumulates over time, decays as OI falls, and burns off when price sweeps
+a level — labeled as such in the UI.
 
 ## Data sources (all free, no API keys) — via CCXT
 
@@ -94,8 +96,8 @@ cd frontend && npm run build
 Views: Overview (positioning table + divergence chart + collector status),
 Symbol (candlestick/volume/pool markers, positioning small-multiples, live
 signals), Trade Planner (entry/SL/TPs/size with price-line chart, saved plans),
-Whales & Large Trades (live tape + stored tape + liquidations + Hyperliquid),
-Liquidity Map (pools + estimated clusters), Signal Log (paper-validation).
+Order Book (live L2 depth/spread/imbalance/walls via CCXT — Binance USDM, Bybit, Hyperliquid),
+Liquidity Heatmap (CoinGlass-style estimated liquidation heat), Signal Log (paper-validation).
 
 One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m unittest discover tests -v`
 
@@ -104,8 +106,8 @@ One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m 
 1. **Overview** — per-symbol fade score, funding, retail vs top-trader L/S, 24h divergence chart
 2. **Symbol Deep-Dive** — price/OI/funding/positioning charts + live signals with reasons
 3. **Trade Planner** — entry zone, stop loss (structure ± ATR buffer), TP1/TP2/TP3 (liquidity pools / R-multiples), position size from account + risk %; plans can be saved to the log. Saved plans are watched by the collector: when price returns to a plan's entry zone (±0.25×risk distance) after moving away, an **entry-hit alert** fires — bell badge + toast (and browser notification if granted) in the top bar; alerts persist in the DB and can be marked read from the bell panel
-4. **Whales & Large Trades** — flagged whale-sized trades, liquidations (if WS running), Hyperliquid watch wallets
-5. **Liquidity Map** — swing pools (equal highs/lows = resting stop liquidity) + estimated liquidation clusters
+4. **Order Book** — live L2 depth via CCXT `fetch_order_book` (venue switcher: Binance USDM / Bybit / Hyperliquid): best bid/ask, spread, mid, bid/ask imbalance, cumulative depth chart, bid/ask ladder with notional bars, largest wall levels. Snapshot-only (never stored), polled every 5s. (The collector still flags whale-sized trades into the DB in the background.)
+5. **Liquidity Heatmap** — CoinGlass-style estimated liquidation heatmap (time×price grid; side toggle all/long/short, leverage blended/10×/20×/50×, window 24h–30d; price-path overlay, hover values)
 6. **Signal Log** — every fired signal with its reasoning and a crude next-close move check
 7. **Collector Health** — per-source uptime/errors, row counts
 
@@ -256,7 +258,7 @@ tracker/
   collector.py         polling + backfill + signal firing (python -m tracker.collector)
   db.py                SQLite store (snapshots, klines, trades, liquidations, signals)
   signals.py           fade scoring, sweep & OI-flush detection (pure, unit-tested)
-  liquidity.py         swing pools + estimated liquidation clusters
+  liquidity.py         swing pools + estimated clusters + CoinGlass-style liquidation heatmap builder
   tradeplan.py         entry/SL/TP/position-size generator (structure + ATR + pools, min-risk floor)
   backtest.py          causal backtest over stored history (CLI + API)
 app.py                 Streamlit dashboard

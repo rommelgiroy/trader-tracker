@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tracker.collector import attach_funding_step, flag_whale_trades, merge_shaped, shape_rows
 from tracker.config import Config, Thresholds
 from tracker.db import Store
-from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools, swing_points
+from tracker.liquidity import (build_liquidation_heatmap, estimate_liquidation_clusters,
+                              liquidity_pools, swing_points)
 from tracker.alerts import check_entry_alerts
 from tracker.signals import detect_oi_flush, detect_sweep, evaluate, fade_scores
 
@@ -208,6 +209,64 @@ class TestLiquidity(unittest.TestCase):
         self.assertAlmostEqual(total, 1000.0, delta=1.0)
 
 
+class TestLiquidationHeatmap(unittest.TestCase):
+    def _series(self, n=200, oi=1000.0):
+        ks, px = [], 100.0
+        for i in range(n):
+            px *= 1.001  # slow uptrend 100 -> ~122
+            ks.append({"ts_ms": i * 900_000, "open": px, "high": px * 1.002,
+                       "low": px * 0.998, "close": px, "volume": 50.0})
+        snaps = [{"ts_ms": i * 900_000, "open_interest": oi} for i in range(0, n, 3)]
+        return ks, snaps
+
+    def test_grid_shape_and_oi_totals(self):
+        from tracker.liquidity import build_liquidation_heatmap
+        ks, snaps = self._series()
+        hm = build_liquidation_heatmap(ks, snaps, window_hours=48, price_bins=40, leverage=20)
+        self.assertTrue(hm["times"])
+        self.assertEqual(len(hm["prices"]), 40)
+        self.assertEqual(len(hm["grid_long"]), len(hm["times"]))
+        self.assertEqual(len(hm["grid_short"]), len(hm["times"]))
+        self.assertEqual(len(hm["closes"]), len(hm["times"]))
+        self.assertTrue(all(len(r) == 40 for r in hm["grid_long"] + hm["grid_short"]))
+        # scaled to OI notional: per-bucket long+short ≈ OI × close
+        total_last = sum(hm["grid_long"][-1]) + sum(hm["grid_short"][-1])
+        self.assertAlmostEqual(total_last, 1000.0 * hm["closes"][-1], delta=1.0)
+        # long heat sits below price, short heat above (latest bucket)
+        prices = hm["prices"]
+        long_idx = max(range(40), key=lambda i: hm["grid_long"][-1][i])
+        short_idx = max(range(40), key=lambda i: hm["grid_short"][-1][i])
+        self.assertLess(prices[long_idx], hm["closes"][-1])
+        self.assertGreater(prices[short_idx], hm["closes"][-1])
+
+    def test_burnoff_on_sweep(self):
+        from tracker.liquidity import build_liquidation_heatmap
+        ks, snaps = self._series(n=120)
+        # find a long-heat bin in a mid bucket, then crash through it with a wick
+        hm0 = build_liquidation_heatmap(ks, snaps, window_hours=30, price_bins=40, leverage=10)
+        mid = len(hm0["times"]) // 2
+        hot = max(range(40), key=lambda i: hm0["grid_long"][mid][i])
+        self.assertGreater(hm0["grid_long"][mid][hot], 0)
+        crash_price = hm0["prices"][hot]
+        n = len(ks)
+        ks2 = ks + [{"ts_ms": n * 900_000, "open": crash_price * 1.01,
+                     "high": crash_price * 1.02, "low": crash_price * 0.99,
+                     "close": crash_price * 1.005, "volume": 1.0}]
+        snaps2 = snaps + [{"ts_ms": n * 900_000, "open_interest": 1000.0}]
+        hm = build_liquidation_heatmap(ks2, snaps2, window_hours=30, price_bins=40, leverage=10)
+        # grid geometry may shift with the crash candle; check the bin nearest
+        # the crash price in the final bucket is burned to (near) zero relative
+        # to the pre-crash hot value at the same price level.
+        j = min(range(len(hm["prices"])), key=lambda i: abs(hm["prices"][i] - crash_price))
+        self.assertLess(hm["grid_long"][-1][j], hm0["grid_long"][mid][hot] * 0.5)
+
+    def test_empty_inputs(self):
+        from tracker.liquidity import build_liquidation_heatmap
+        hm = build_liquidation_heatmap([], [])
+        self.assertEqual(hm["times"], [])
+        self.assertEqual(hm["grid_long"], [])
+
+
 class TestFundingAttach(unittest.TestCase):
     def test_step_function_causal(self):
         rows = [{"ts_ms": 300}, {"ts_ms": 1000}, {"ts_ms": 2000}, {"ts_ms": 3000}]
@@ -244,6 +303,29 @@ class TestMerge(unittest.TestCase):
         t2 = _norm_trade({"timestamp": 6, "price": 50.0, "amount": 1.0, "id": "7",
                           "side": "sell", "info": {}}, "BTCUSDT")
         self.assertTrue(t2["is_buyer_maker"])  # sell-side taker -> buyer was maker
+
+    def test_order_book_normalizer(self):
+        from tracker.ccxt_client import _norm_order_book
+        # deliberately unsorted inputs; normalizer must sort + accumulate
+        book = _norm_order_book(
+            {"bids": [[99.0, 1.0], [100.0, 2.0]], "asks": [[102.0, 1.0], [101.0, 3.0]],
+             "timestamp": 1234, "nonce": 7}, "BTCUSDT", "binanceusdm")
+        self.assertEqual([b["price"] for b in book["bids"]], [100.0, 99.0])
+        self.assertEqual([a["price"] for a in book["asks"]], [101.0, 102.0])
+        self.assertEqual(book["bids"][0]["notional"], 200.0)
+        self.assertEqual(book["bids"][1]["cumulative"], 299.0)   # 200 + 99
+        self.assertEqual(book["asks"][1]["cumulative"], 405.0)   # 303 + 102
+        self.assertEqual(book["best_bid"], 100.0)
+        self.assertEqual(book["best_ask"], 101.0)
+        self.assertEqual(book["spread"], 1.0)
+        self.assertAlmostEqual(book["mid_price"], 100.5)
+        self.assertAlmostEqual(book["imbalance_pct"], 299.0 / 704.0 * 100, places=2)
+        self.assertEqual(book["walls_bids"][0]["price"], 100.0)  # largest notional
+        self.assertEqual(book["walls_asks"][0]["price"], 101.0)
+        self.assertEqual(book["timestamp"], 1234)
+        empty = _norm_order_book({"bids": [], "asks": []}, "BTCUSDT", "bybit")
+        self.assertIsNone(empty["best_bid"])
+        self.assertIsNone(empty["imbalance_pct"])
 
     def test_shape_and_merge(self):
         raw_oi = [{"timestamp": 300_000, "sumOpenInterest": "10", "sumOpenInterestValue": "1000"},

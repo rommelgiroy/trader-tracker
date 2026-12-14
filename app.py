@@ -18,7 +18,7 @@ import streamlit as st
 from tracker.ccxt_client import CcxtClient
 from tracker.config import Config, ROOT
 from tracker.db import Store
-from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools
+from tracker.liquidity import build_liquidation_heatmap, liquidity_pools
 from tracker.signals import evaluate, latest_composite
 from tracker.tradeplan import generate_trade_plan
 
@@ -44,12 +44,10 @@ def raw_conn():
     return conn
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def live_largest_trades(symbol: str, limit: int = 500, top: int = 25) -> list[dict]:
-    """Largest recent Binance aggTrades for a symbol, fetched live (cached 60s)."""
-    trades = CcxtClient().agg_trades(symbol, limit=limit)
-    trades.sort(key=lambda t: -t["notional_usd"])
-    return trades[:top]
+@st.cache_data(ttl=5, show_spinner=False)
+def live_order_book(symbol: str, venue: str, limit: int) -> dict:
+    """Live L2 order book via CCXT fetch_order_book (cached 5s)."""
+    return CcxtClient(venue).order_book(symbol, limit=limit)
 
 
 store = get_store()
@@ -64,8 +62,8 @@ if counts["snapshots"] == 0:
     st.warning("Database exists but has no snapshots yet. Run `python -m tracker.collector --backfill`, then refresh.")
     st.stop()
 
-page = st.sidebar.radio("Page", ["Overview", "Symbol Deep-Dive", "Trade Planner", "Whales & Large Trades",
-                                 "Liquidity Map", "Signal Log", "Collector Health"])
+page = st.sidebar.radio("Page", ["Overview", "Symbol Deep-Dive", "Trade Planner", "Order Book",
+                                 "Liquidity Heatmap", "Signal Log", "Collector Health"])
 st.sidebar.caption(f"DB rows: {counts}")
 if st.sidebar.button("↻ Refresh data"):
     st.cache_resource.clear()
@@ -385,95 +383,91 @@ elif page == "Trade Planner":
         st.caption("No saved plans yet — generate one above and click Save.")
 
 # --------------------------------------------------------------------------
-elif page == "Whales & Large Trades":
-    st.header("Whale activity")
+elif page == "Order Book":
+    st.header("Order book")
     import pandas as pd
-    whale_sym = st.sidebar.selectbox("Symbol (live panel)", cfg.symbols, key="whale_sym")
+    ob_sym = st.sidebar.selectbox("Symbol", cfg.symbols, key="ob_sym")
+    venue_label = st.sidebar.selectbox("Venue", ["Binance USDM", "Bybit", "Hyperliquid"], key="ob_venue")
+    venue_id = {"Binance USDM": "binanceusdm", "Bybit": "bybit", "Hyperliquid": "hyperliquid"}[venue_label]
+    ob_limit = st.sidebar.selectbox("Levels", [20, 50, 100, 500], index=2, key="ob_limit")
 
-    st.subheader(f"Largest live trades — {whale_sym} (Binance aggTrades)")
-    st.caption("Fetched live from Binance (last 500 aggTrades, top 25 by notional; cached 60s). "
-               "Buyer-maker = aggressive seller hit the bids; otherwise aggressive buyer lifted asks.")
+    st.caption("Live L2 depth via CCXT fetch_order_book (cached 5s). Displayed liquidity can vanish "
+               "instantly (cancels/spoofing) — book imbalance is a snapshot, not a direction guarantee.")
     try:
-        live = live_largest_trades(whale_sym)
-        if live:
-            df = pd.DataFrame(live)
-            df["time"] = df["ts_ms"].map(lambda t: time.strftime("%H:%M:%S", time.gmtime(t / 1000)))
-            df["side"] = df["is_buyer_maker"].map(lambda b: "aggressive SELL" if b else "aggressive BUY")
-            df["notional_usd"] = df["notional_usd"].round(0)
-            st.dataframe(df[["time", "price", "qty", "notional_usd", "side"]], use_container_width=True)
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Largest print", f"${live[0]['notional_usd']:,.0f}")
-            total_aggr_sell = sum(t["notional_usd"] for t in live if t["is_buyer_maker"])
-            total_aggr_buy = sum(t["notional_usd"] for t in live if not t["is_buyer_maker"])
-            m2.metric("Top-25 aggressive BUY $", f"${total_aggr_buy:,.0f}")
-            m3.metric("Top-25 aggressive SELL $", f"${total_aggr_sell:,.0f}")
-        else:
-            st.info("Binance returned no aggTrades for this symbol right now — try Refresh data in the sidebar.")
+        book = live_order_book(ob_sym, venue_id, ob_limit)
     except Exception as e:  # noqa: BLE001
-        st.warning(f"Live aggTrades fetch failed ({e}). Stored trades below still show collector history.")
+        st.warning(f"Order book fetch failed for {venue_label} {ob_sym} ({e}).")
+        book = None
 
-    st.subheader("Stored whale-sized trades (collector)")
-    st.caption(f"Flagged by the collector: notional ≥ ${cfg.large_trade_usd:,.0f} OR ≥10× the sample median "
-               "(floored at $100k). Persisted across cycles — this is your historical whale tape.")
-    big = store.query("SELECT * FROM large_trades ORDER BY ts_ms DESC LIMIT 200")
-    if big:
-        df = pd.DataFrame(big)
-        df["time"] = df["ts_ms"].map(lambda t: time.strftime("%m-%d %H:%M:%S", time.gmtime(t / 1000)))
-        df["side"] = df["is_buyer_maker"].map(lambda b: "aggressive SELL" if b else "aggressive BUY")
-        st.dataframe(df[["time", "symbol", "price", "qty", "notional_usd", "side"]], use_container_width=True)
-    else:
-        st.info("No stored whale prints yet — the collector flags them each cycle (new adaptive rule); the live panel above always shows the current largest prints.")
+    if book:
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Best bid", f"{book['best_bid']:,.0f}" if book.get("best_bid") else "—")
+        m2.metric("Best ask", f"{book['best_ask']:,.0f}" if book.get("best_ask") else "—")
+        m3.metric("Spread", f"{book['spread']:,.0f}" if book.get("spread") is not None else "—",
+                  f"{book['spread_pct']:.3f}%" if book.get("spread_pct") is not None else None)
+        m4.metric("Mid", f"{book['mid_price']:,.0f}" if book.get("mid_price") else "—")
+        m5.metric("Imbalance (bid %)", f"{book['imbalance_pct']:.1f}%" if book.get("imbalance_pct") is not None else "—",
+                  f"bid ${book['bid_notional_usd']:,.0f} · ask ${book['ask_notional_usd']:,.0f}")
 
-    hlpos = store.query("SELECT * FROM hl_positions ORDER BY ts_ms DESC LIMIT 100")
-    st.subheader("Hyperliquid — whale wallets & market-wide OI")
-    if hlpos:
-        st.dataframe(pd.DataFrame(hlpos), use_container_width=True)
-    else:
-        hl_latest = store.query(
-            "SELECT symbol, mark_price, funding_rate, open_interest, oi_value_usd FROM venue_snapshots "
-            "WHERE venue='hyperliquid' AND ts_ms=(SELECT MAX(ts_ms) FROM venue_snapshots v2 "
-            "WHERE v2.venue='hyperliquid' AND v2.symbol=venue_snapshots.symbol) ORDER BY symbol")
-        if hl_latest:
-            st.dataframe(pd.DataFrame(hl_latest), use_container_width=True)
-        st.caption("Market-wide Hyperliquid OI/funding (latest collector snapshot). "
-                   "To track specific whale wallets, add public addresses under `[hyperliquid] watch_addresses` in config.toml and restart the collector.")
+        show_n = min(ob_limit, 25)
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.subheader("Asks")
+            asks = list(reversed(book["asks"][:show_n]))
+            st.dataframe(pd.DataFrame(asks, columns=["price", "qty", "notional", "cumulative"]) if asks
+                         else pd.DataFrame(columns=["price", "qty", "notional", "cumulative"]),
+                         use_container_width=True)
+        with col_b:
+            st.subheader("Bids")
+            bids = book["bids"][:show_n]
+            st.dataframe(pd.DataFrame(bids, columns=["price", "qty", "notional", "cumulative"]) if bids
+                         else pd.DataFrame(columns=["price", "qty", "notional", "cumulative"]),
+                         use_container_width=True)
+        st.caption(f"Snapshot {time.strftime('%H:%M:%SZ', time.gmtime(book['timestamp'] / 1000))} · "
+                   f"{venue_label} · top {show_n} levels per side in ladder (stats use full depth).")
 
 # --------------------------------------------------------------------------
-elif page == "Liquidity Map":
+elif page == "Liquidity Heatmap":
     sym = st.sidebar.selectbox("Symbol", cfg.symbols, key="liq_sym")
-    ks = store.klines(sym, cfg.kline_interval, limit=500)
+    win_label = st.sidebar.selectbox("Window", ["24h", "3d", "7d", "30d · max"], index=2, key="hm_window")
+    win_h = {"24h": 24, "3d": 72, "7d": 168, "30d · max": 720}[win_label]
+    lev_label = st.sidebar.selectbox("Assumed leverage", ["Blended", "10×", "20×", "50×"], key="hm_lev")
+    lev = {"Blended": "blended", "10×": 10, "20×": 20, "50×": 50}[lev_label]
+    ks_all = store.klines(sym, cfg.kline_interval, limit=20000)
+    snaps_all = store.snapshots(sym, limit=20000)
     snap = store.latest_snapshot(sym) or {}
-    pools = liquidity_pools(ks)
-    last = snap.get("mark_price") or (ks[-1]["close"] if ks else None)
-    import pandas as pd
-    st.header(f"{sym} liquidity pools")
-    st.caption("Buy-side pools sit ABOVE swing highs (short stops + short liquidations); sell-side pools BELOW swing lows "
-               "(long stops + long liquidations). Strength = repeated tests + volume. Sweeping a pool and rejecting = hunt signal.")
-    agree = []
-    for p in pools:
-        agree.append({**p, "side": "buy-side (above highs)" if p["kind"] == "high" else "sell-side (below lows)",
-                      "dist_%": round((p["price"] - last) / last * 100, 2) if last else None,
-                      "last_touch": time.strftime("%m-%d %H:%M", time.gmtime(p["last_ts_ms"] / 1000))})
-    if agree:
-        st.dataframe(pd.DataFrame(agree)[["side", "price", "dist_%", "touches", "strength", "last_touch"]],
-                     use_container_width=True)
-
-    st.subheader("Estimated liquidation clusters — MODEL, not ground truth")
-    st.warning("True liquidation price levels are not published by any free API. This distributes current OI across the "
-               "recent range weighted by traded volume — a proxy for where leveraged entries cluster. Use for orientation only.")
-    clusters = estimate_liquidation_clusters(ks, snap.get("open_interest"))
-    if clusters:
-        top = sorted(clusters, key=lambda c: -c["est_open_interest"])[:15]
-        st.dataframe(pd.DataFrame(sorted(top, key=lambda c: c["price"])), use_container_width=True)
+    last = snap.get("mark_price") or (ks_all[-1]["close"] if ks_all else None)
+    st.header(f"{sym} liquidation heatmap — MODEL, not ground truth")
+    st.warning("CoinGlass-style ESTIMATE: trades are assumed to open leveraged positions liquidating near "
+               "entry×(1−1/L) (longs) / ×(1+1/L) (shorts); heat persists, decays as OI falls, and burns off when "
+               "price sweeps a level. True liquidation levels are not published by any free API.")
+    hm = build_liquidation_heatmap(ks_all, snaps_all, window_hours=win_h, leverage=lev)
+    if hm["times"]:
+        def _hottest(grid):
+            if not grid:
+                return None
+            row = grid[-1]
+            i = row.index(max(row))
+            return hm["prices"][i], row[i]
+        hl_, hs_ = _hottest(hm["grid_long"]), _hottest(hm["grid_short"])
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Last price", f"{last:,.0f}" if last else "—")
+        m2.metric("Hottest long-liq zone", f"{hl_[0]:,.0f}" if hl_ else "—", f"${hl_[1]:,.0f}" if hl_ else None)
+        m3.metric("Hottest short-liq zone", f"{hs_[0]:,.0f}" if hs_ else "—", f"${hs_[1]:,.0f}" if hs_ else None)
         try:
-            import plotly.graph_objects as go
-            fig = go.Figure(data=[go.Bar(x=[c["pct_from_last"] for c in clusters], y=[c["est_open_interest"] for c in clusters],
-                         marker_color=["#e74c3c" if c["side"].startswith("short") else "#2ecc71" for c in clusters])])
-            fig.update_layout(title="Estimated OI by price bucket (% from last price)", height=380,
-                              xaxis_title="% from last price", yaxis_title="estimated OI (base units)")
+            import plotly.express as px
+            combined = [[l + s for l, s in zip(rl, rs)] for rl, rs in zip(hm["grid_long"], hm["grid_short"])]
+            z = [list(reversed(row)) for row in zip(*combined)] if combined else []
+            xlabels = [time.strftime("%m-%d %H:%M", time.gmtime(t / 1000)) for t in hm["times"]]
+            fig = px.imshow(z, x=xlabels, y=list(reversed(hm["prices"])), aspect="auto",
+                            color_continuous_scale="inferno", origin="upper",
+                            labels={"x": "time (UTC)", "y": "price", "color": "est. liquidation $"})
+            fig.update_layout(height=520, title=f"{sym} estimated liquidation heat ({win_label})")
             st.plotly_chart(fig, use_container_width=True)
-        except ImportError:
-            pass
+        except Exception as e:  # noqa: BLE001
+            st.info(f"Heatmap chart unavailable ({e}).")
+    else:
+        st.info("No heatmap history yet — needs stored candle + OI snapshots (tracked symbols accumulate them each cycle).")
 
 # --------------------------------------------------------------------------
 elif page == "Signal Log":

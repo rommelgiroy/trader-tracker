@@ -2,8 +2,9 @@
 clients (formerly tracker/clients.py, urllib-based).
 
 All market data flows through CCXT unified methods where they exist
-(fetch_ohlcv, fetch_trades, fetch_ticker(s), fetch_open_interest(_history),
-fetch_funding_rate(_history), fetch_long_short_ratio_history). Binance
+(fetch_ohlcv, fetch_trades, fetch_order_book, fetch_ticker(s),
+fetch_open_interest(_history), fetch_funding_rate(_history),
+fetch_long_short_ratio_history). Binance
 futures/data positioning endpoints that CCXT does not unify (top-trader
 account/position ratios, taker flow) are called via CCXT implicit methods
 (fapiDataGet*) — still inside CCXT, no raw urllib anywhere.
@@ -68,6 +69,59 @@ def _i(v, default=None):
         return default
 
 
+def _norm_order_book(book: dict, symbol: str, exchange_id: str) -> dict:
+    """CCXT fetch_order_book {bids, asks, timestamp, nonce} -> normalized book.
+
+    Each level becomes {price, qty, notional, cumulative} (cumulative notional
+    from the best price outward). Bids sorted desc, asks asc (defensive —
+    venues should already return them sorted). Summary stats: best bid/ask,
+    spread ($ + %), mid, per-side depth notional, bid share of total depth
+    (`imbalance_pct`, >50 = bid-heavy), and the top-3 largest levels per side
+    (`walls`). Pure function (unit-tested)."""
+    def _levels(rows, reverse):
+        out, cum = [], 0.0
+        parsed = []
+        for r in rows or []:
+            price, qty = _f(r[0]), _f(r[1])
+            if price is None or qty is None:
+                continue
+            parsed.append((price, qty))
+        parsed.sort(key=lambda x: x[0], reverse=reverse)
+        for price, qty in parsed:
+            notional = price * qty
+            cum += notional
+            out.append({"price": price, "qty": qty,
+                        "notional": round(notional, 2), "cumulative": round(cum, 2)})
+        return out
+
+    bids = _levels(book.get("bids"), reverse=True)
+    asks = _levels(book.get("asks"), reverse=False)
+    best_bid = bids[0]["price"] if bids else None
+    best_ask = asks[0]["price"] if asks else None
+    mid = (best_bid + best_ask) / 2 if (best_bid is not None and best_ask is not None) else None
+    spread = (best_ask - best_bid) if (best_bid is not None and best_ask is not None) else None
+    bid_notional = bids[-1]["cumulative"] if bids else 0.0
+    ask_notional = asks[-1]["cumulative"] if asks else 0.0
+    total = bid_notional + ask_notional
+
+    def _walls(levels):
+        return sorted(levels, key=lambda x: -x["notional"])[:3]
+
+    return {
+        "symbol": symbol, "venue": exchange_id,
+        "timestamp": _i(book.get("timestamp")) or int(time.time() * 1000),
+        "nonce": book.get("nonce"),
+        "bids": bids, "asks": asks,
+        "best_bid": best_bid, "best_ask": best_ask,
+        "spread": round(spread, 6) if spread is not None else None,
+        "spread_pct": round(spread / mid * 100, 4) if (spread is not None and mid) else None,
+        "mid_price": mid,
+        "bid_notional_usd": round(bid_notional, 2), "ask_notional_usd": round(ask_notional, 2),
+        "imbalance_pct": round(bid_notional / total * 100, 2) if total > 0 else None,
+        "walls_bids": _walls(bids), "walls_asks": _walls(asks),
+    }
+
+
 def _norm_ohlcv(rows) -> list[dict]:
     """CCXT [ts, o, h, l, c, v] lists -> internal kline dicts."""
     out = []
@@ -127,6 +181,20 @@ class CcxtClient:
         cs = self.ccxt_symbol(symbol)
         trades = self.ex.fetch_trades(cs, limit=limit)
         return [_norm_trade(t, symbol) for t in trades]
+
+    def order_book(self, symbol, limit=100) -> dict:
+        """Unified CCXT fetch_order_book, normalized via _norm_order_book.
+        Symbol conversion follows the venue (Hyperliquid uses USDC pairs).
+        If a venue rejects the requested limit, retries once unbounded."""
+        if self.exchange_id == HYPERLIQUID_ID:
+            cs = hyperliquid_symbol(symbol)
+        else:
+            cs = self.ccxt_symbol(symbol)
+        try:
+            book = self.ex.fetch_order_book(cs, limit=limit)
+        except Exception:  # noqa: BLE001 - venue-specific limit validation
+            book = self.ex.fetch_order_book(cs)
+        return _norm_order_book(book, symbol, self.exchange_id)
 
     def ticker_24hr(self) -> list[dict]:
         """All USDT perp 24h tickers (for the market-movers board)."""

@@ -28,7 +28,15 @@ export interface TradePlan {
   invalidation: string; reasons: string[]; klines?: Kline[];
 }
 export interface Pool { kind: string; price: number; touches: number; strength: number; last_ts_ms: number; first_ts_ms?: number; volume?: number; side_label?: string; dist_pct?: number | null; }
-export interface Cluster { price: number; est_open_interest: number; pct_from_last: number; side: string; }
+export interface HeatmapGrid {
+  times: number[]; prices: number[];
+  grid_long: number[][]; grid_short: number[][]; closes: number[];
+  last_price: number | null; leverage: string | number;
+  tiers: Array<[number, number]>; window_hours: number; source: string;
+}
+export interface HeatmapData {
+  symbol: string; last_price: number | null; pools: Pool[]; heatmap: HeatmapGrid;
+}
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(path, { headers: { Accept: "application/json" } });
@@ -68,12 +76,16 @@ export const api = {
   deepdive: (symbol: string) =>
     getJson<{ symbol: string; tracked?: boolean; core?: boolean; latest: Snapshot; snapshots: Snapshot[]; klines: Kline[]; signals: Signal[]; venues: VenueSnap[] }>(
       `/api/symbols/${encodeURIComponent(symbol)}/deepdive`),
-  liquidity: (symbol: string) =>
-    getJson<{ symbol: string; last_price: number | null; pools: Pool[]; clusters: Cluster[] }>(`/api/liquidity/${encodeURIComponent(symbol)}`),
+  liquidityHeatmap: (symbol: string, windowHours: number, leverage: string) =>
+    getJson<HeatmapData>(`/api/liquidity/${encodeURIComponent(symbol)}?window_hours=${windowHours}&bins=56&leverage=${encodeURIComponent(leverage)}`),
+  liquidityPools: (symbol: string) =>
+    getJson<{ symbol: string; last_price: number | null; pools: Pool[] }>(
+      `/api/liquidity/${encodeURIComponent(symbol)}?window_hours=1&include_grid=false`),
   marketMovers: () =>
     getJson<{ gainers: MarketMover[]; losers: MarketMover[]; tracked_symbols: string[]; core_symbols: string[]; updated_ts: number }>("/api/market-movers"),
   backtest: (fresh = false) => getJson<BacktestData>(`/api/backtest${fresh ? "?fresh=1" : ""}`),
-  whales: (symbol: string) => getJson<WhalesData>(`/api/whales?symbol=${symbol}`),
+  orderBook: (symbol: string, venue: string, limit: number) =>
+    getJson<OrderBookData>(`/api/orderbook?symbol=${encodeURIComponent(symbol)}&venue=${encodeURIComponent(venue)}&limit=${limit}`),
   signals: () => getJson<{ signals: SignalLogRow[] }>("/api/signals"),
   health: () => getJson<HealthData>("/api/collector-health"),
   createPlan: (body: PlanRequest) => postJson<TradePlan>("/api/trade-plan", body),
@@ -93,13 +105,15 @@ export interface PlanRequest {
   symbol: string; direction: string; account_size: number; risk_pct: number;
   source: string; signal_kind?: string | null; score?: number | null;
 }
-export interface WhalesData {
-  symbol: string;
-  live_largest: Array<{ ts_ms: number; price: number; qty: number; notional_usd: number; is_buyer_maker: boolean }>;
-  stored_large_trades: Array<Record<string, unknown>>;
-  hl_positions: Array<Record<string, unknown>>;
-  hl_latest: Array<Record<string, unknown>>;
-  threshold_usd: number;
+export interface BookLevel { price: number; qty: number; notional: number; cumulative: number; }
+export interface BookWall { price: number; qty: number; notional: number; }
+export interface OrderBookData {
+  symbol: string; venue: string; timestamp: number; nonce?: number | string | null;
+  bids: BookLevel[]; asks: BookLevel[];
+  best_bid: number | null; best_ask: number | null;
+  spread: number | null; spread_pct: number | null; mid_price: number | null;
+  bid_notional_usd: number; ask_notional_usd: number; imbalance_pct: number | null;
+  walls_bids: BookWall[]; walls_asks: BookWall[];
 }
 export interface SignalLogRow extends Signal { next_close?: number | null; fwd_move_pct?: number | null; }
 export interface MarketMover { symbol: string; last_price: number; price_change_pct: number; quote_volume_usd: number; tracked: boolean; }

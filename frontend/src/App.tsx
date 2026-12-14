@@ -1,26 +1,26 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { api, triggerRefresh, usePoll, type Signal } from "./api";
 import { fmtTime } from "./format";
-import { ActivityIcon, CandleIcon, CrosshairIcon, GridIcon, HistoryIcon, LayersIcon, RankIcon, RefreshIcon, WavesIcon } from "./components/Icon";
+import { ActivityIcon, BookIcon, CandleIcon, CrosshairIcon, GridIcon, HeatIcon, HistoryIcon, RankIcon, RefreshIcon } from "./components/Icon";
 import Overview from "./views/Overview";
 import TopTen from "./views/TopTen";
 import Backtest from "./views/Backtest";
 import DeepDive from "./views/DeepDive";
 import Planner from "./views/Planner";
-import Whales from "./views/Whales";
-import Liquidity from "./views/Liquidity";
+import OrderBook from "./views/OrderBook";
+import Heatmap from "./views/Heatmap";
 import Signals from "./views/Signals";
 import AlertsBell from "./components/Alerts";
 
-type View = "overview" | "top10" | "symbol" | "planner" | "whales" | "liquidity" | "backtest" | "signals";
+type View = "overview" | "top10" | "symbol" | "planner" | "orderbook" | "heatmap" | "backtest" | "signals";
 
 const NAV: Array<{ id: View; label: string; icon: (p: { size?: number }) => ReactElement; hint: string }> = [
   { id: "overview", label: "Overview", icon: GridIcon, hint: "Crowding, divergence, collector status" },
   { id: "top10", label: "Top 10", icon: RankIcon, hint: "Ranked majors by open interest, volume, fade score" },
   { id: "symbol", label: "Symbol", icon: CandleIcon, hint: "Price, positioning flows, live signals" },
   { id: "planner", label: "Trade Planner", icon: CrosshairIcon, hint: "Entry, stop, targets, size" },
-  { id: "whales", label: "Whales & Large Trades", icon: WavesIcon, hint: "Whale tape and Hyperliquid" },
-  { id: "liquidity", label: "Liquidity Map", icon: LayersIcon, hint: "Pools and estimated liquidation clusters" },
+  { id: "orderbook", label: "Order Book", icon: BookIcon, hint: "Live depth, spread, imbalance and walls" },
+  { id: "heatmap", label: "Liquidity Heatmap", icon: HeatIcon, hint: "CoinGlass-style estimated liquidation heat + pools" },
   { id: "backtest", label: "Backtest", icon: HistoryIcon, hint: "Causal backtest of the fade/sweep strategy over stored history" },
   { id: "signals", label: "Signal Log", icon: ActivityIcon, hint: "Paper-validation record" },
 ];
@@ -107,8 +107,8 @@ export default function App() {
         {view === "top10" && <TopTen goDeepDive={goDeepDive} />}
         {view === "symbol" && <DeepDive symbol={symbol} planSignal={planSignal} trackedSymbols={health.data?.symbols} />}
         {view === "planner" && <Planner symbol={symbol} preset={preset} />}
-        {view === "whales" && <Whales symbol={symbol} symbols={health.data?.symbols} />}
-        {view === "liquidity" && <Liquidity symbol={symbol} />}
+        {view === "orderbook" && <OrderBook symbol={symbol} symbols={health.data?.symbols} />}
+        {view === "heatmap" && <Heatmap symbol={symbol} />}
         {view === "backtest" && <Backtest />}
         {view === "signals" && <Signals />}
       </main>

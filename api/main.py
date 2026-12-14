@@ -20,17 +20,20 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from tracker.backtest import run_backtest
-from tracker.ccxt_client import CcxtClient
+from tracker.ccxt_client import BYBIT_ID, EXCHANGE_ID, HYPERLIQUID_ID, CcxtClient
 from tracker.config import Config
 from tracker.db import Store
 from tracker.collector import FIELD_BUILDERS, merge_shaped, shape_rows
-from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools
+from tracker.liquidity import build_liquidation_heatmap, liquidity_pools
 from tracker.signals import evaluate, latest_composite
 from tracker.tradeplan import generate_trade_plan
 
 CFG = Config.load()
 STORE = Store(CFG.db_path)
 BINANCE = CcxtClient()
+# Order-book venues (CCXT fetch_order_book; live-only, never stored).
+VENUE_CLIENTS = {EXCHANGE_ID: BINANCE, BYBIT_ID: CcxtClient(BYBIT_ID),
+                 HYPERLIQUID_ID: CcxtClient(HYPERLIQUID_ID)}
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 
@@ -48,6 +51,8 @@ app.add_middleware(
 )
 
 _live_cache: dict[str, tuple[float, list[dict]]] = {}
+_orderbook_cache: dict[tuple, tuple[float, dict]] = {}
+_liquidity_cache: dict[tuple, tuple[float, dict]] = {}
 
 
 def _check_symbol(symbol: str) -> str:
@@ -278,36 +283,28 @@ def untrack_symbol(symbol: str):
     return {"symbol": symbol, "tracked": False, "already": False, "symbols": CFG.symbols}
 
 
-@app.get("/api/whales")
-def whales(symbol: str | None = None, live_limit: int = Query(500, ge=50, le=1000)):
+@app.get("/api/orderbook")
+def orderbook(symbol: str | None = None, venue: str = EXCHANGE_ID,
+              limit: int = Query(100, ge=5, le=500)):
+    """Live L2 order book via CCXT fetch_order_book (Binance USDM / Bybit /
+    Hyperliquid). Snapshot only — never stored. Cached 2s in-process so the
+    UI's 5s polling doesn't hammer the venue."""
     sym = symbol or CFG.symbols[0]
     _validate_symbol(sym)
-    # live largest trades (cached 45s in-process)
+    client = VENUE_CLIENTS.get(venue)
+    if client is None:
+        raise HTTPException(422, f"unknown venue {venue!r}; valid: {sorted(VENUE_CLIENTS)}")
+    key = (venue, sym, limit)
     now = time.time()
-    hit = _live_cache.get(sym)
-    if hit and now - hit[0] < 45:
-        live = hit[1]
-    else:
-        try:
-            trades = BINANCE.agg_trades(sym, limit=live_limit)
-            trades.sort(key=lambda t: -t["notional_usd"])
-            live = trades[:25]
-            _live_cache[sym] = (now, live)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(502, f"Binance aggTrades fetch failed: {e}")
-    stored = STORE.query("SELECT * FROM large_trades ORDER BY ts_ms DESC LIMIT 200")
-    hl_positions = STORE.query("SELECT * FROM hl_positions ORDER BY ts_ms DESC LIMIT 100")
-    hl_latest = STORE.query(
-        "SELECT symbol, mark_price, funding_rate, open_interest, oi_value_usd, MAX(ts_ms) AS ts_ms "
-        "FROM venue_snapshots WHERE venue='hyperliquid' GROUP BY symbol ORDER BY symbol")
-    return {
-        "symbol": sym,
-        "live_largest": live,
-        "stored_large_trades": stored,
-        "hl_positions": hl_positions,
-        "hl_latest": hl_latest,
-        "threshold_usd": CFG.large_trade_usd,
-    }
+    hit = _orderbook_cache.get(key)
+    if hit and now - hit[0] < 2:
+        return hit[1]
+    try:
+        payload = client.order_book(sym, limit=limit)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"order book fetch failed for {venue} {sym}: {e}")
+    _orderbook_cache[key] = (now, payload)
+    return payload
 
 
 @app.get("/api/market-movers")
@@ -352,18 +349,60 @@ def signals(limit: int = Query(300, ge=1, le=1000)):
 
 
 @app.get("/api/liquidity/{symbol}")
-def liquidity(symbol: str):
+def liquidity(symbol: str, window_hours: float = Query(168, ge=1, le=720),
+              bins: int = Query(56, ge=20, le=120), leverage: str = "blended",
+              include_grid: bool = True):
+    """Swing pools + CoinGlass-style estimated liquidation HEATMAP (model).
+
+    Heatmap grid is built from stored klines/snapshots (tracked symbols);
+    untracked symbols fall back to the live-data path (thinner history).
+    Cached 60s — the model only moves with new candles/OI snapshots."""
     _validate_symbol(symbol)
-    d = _symbol_data(symbol, snaps_limit=50, klines_limit=500)
-    ks = d["klines"]
-    snap = d["latest"]
-    pools = liquidity_pools(ks)
+    if leverage == "blended":
+        lev: object = "blended"
+    else:
+        try:
+            lev = float(leverage)
+        except ValueError:
+            raise HTTPException(422, f"invalid leverage {leverage!r}; use 'blended' or a number")
+        if not (2 <= lev <= 200):
+            raise HTTPException(422, f"leverage {lev} out of range (2..200)")
+    key = (symbol, window_hours, bins, str(lev), include_grid)
+    now = time.time()
+    hit = _liquidity_cache.get(key)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+
+    tracked = symbol in CFG.symbols
+    if tracked:
+        ks_all = STORE.klines(symbol, CFG.kline_interval, limit=20000)
+        snaps_all = STORE.snapshots(symbol, limit=20000)
+    else:
+        ks_all, snaps_all = [], []
+    if ks_all and snaps_all:
+        ks = ks_all
+        pool_ks = ks_all[-500:]
+        snap = latest_composite(snaps_all)
+    else:
+        d = _symbol_data(symbol, snaps_limit=288, klines_limit=1000)
+        ks, snaps_all = d["klines"], d["snapshots"]
+        pool_ks = ks
+        snap = d["latest"]
+    pools = liquidity_pools(pool_ks)
     last = snap.get("mark_price") or (ks[-1]["close"] if ks else None)
     for p in pools:
         p["side_label"] = "buy-side (above highs)" if p["kind"] == "high" else "sell-side (below lows)"
         p["dist_pct"] = round((p["price"] - last) / last * 100, 2) if last else None
-    clusters = estimate_liquidation_clusters(ks, snap.get("open_interest"))
-    return {"symbol": symbol, "last_price": last, "pools": pools, "clusters": clusters}
+    if include_grid:
+        heatmap = build_liquidation_heatmap(ks, snaps_all, window_hours=window_hours,
+                                            price_bins=bins, leverage=lev)
+    else:  # pools-only callers (Symbol deep-dive markers) skip the grid payload
+        heatmap = {"times": [], "prices": [], "grid_long": [], "grid_short": [],
+                   "closes": [], "last_price": last, "leverage": lev, "tiers": [],
+                   "window_hours": window_hours, "source": "model"}
+    payload = {"symbol": symbol, "last_price": last, "pools": pools, "heatmap": heatmap}
+    _liquidity_cache[key] = (now, payload)
+    return payload
 
 
 class TradePlanRequest(BaseModel):
