@@ -97,11 +97,8 @@ export interface WhalesData {
   symbol: string;
   live_largest: Array<{ ts_ms: number; price: number; qty: number; notional_usd: number; is_buyer_maker: boolean }>;
   stored_large_trades: Array<Record<string, unknown>>;
-  liquidations: Array<Record<string, unknown>>;
-  liquidation_totals: { long_liquidated_usd: number; short_liquidated_usd: number; count: number };
   hl_positions: Array<Record<string, unknown>>;
   hl_latest: Array<Record<string, unknown>>;
-  ws_health: Array<{ source: string; ok: number; detail?: string | null; ts_ms: number }>;
   threshold_usd: number;
 }
 export interface SignalLogRow extends Signal { next_close?: number | null; fwd_move_pct?: number | null; }

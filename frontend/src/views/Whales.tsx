@@ -15,8 +15,6 @@ export default function Whales({ symbol, symbols }: { symbol: string; symbols?: 
   const live = data.live_largest;
   const aggrBuy = live.filter((t) => !t.is_buyer_maker).reduce((a, t) => a + t.notional_usd, 0);
   const aggrSell = live.filter((t) => t.is_buyer_maker).reduce((a, t) => a + t.notional_usd, 0);
-  const liqs = data.liquidations;
-  const wsAlive = data.ws_health.filter((h) => h.ok);
 
   return (
     <>
@@ -24,7 +22,6 @@ export default function Whales({ symbol, symbols }: { symbol: string; symbols?: 
         <Stat label="Largest live print" value={live.length ? fmtUsd(live[0].notional_usd) : "—"} sub={`${wsym} · last 500 aggTrades`} />
         <Stat label="Top-25 aggressive buy" value={fmtUsd(aggrBuy)} tone="up" />
         <Stat label="Top-25 aggressive sell" value={fmtUsd(aggrSell)} tone="down" />
-        <Stat label="Liquidations in DB" value={data.liquidation_totals.count.toLocaleString()} sub="WS stream" />
       </div>
 
       <Panel title={`Largest live trades — ${wsym.replace("USDT", "")}`}
@@ -80,55 +77,6 @@ export default function Whales({ symbol, symbols }: { symbol: string; symbols?: 
           </div>
         ) : (
           <EmptyState title="No stored whale prints yet">The collector flags them each cycle with the adaptive rule above. The live panel never depends on storage.</EmptyState>
-        )}
-      </Panel>
-
-      <Panel title="Liquidations — live WS stream" flush>
-        {liqs.length ? (
-          <>
-            <div className="panel-body" style={{ paddingBottom: 0 }}>
-              <div className="stat-grid" style={{ marginBottom: 0 }}>
-                <Stat label="Longs liquidated (last 200)" value={fmtUsd(data.liquidation_totals.long_liquidated_usd)} tone="down" />
-                <Stat label="Shorts liquidated (last 200)" value={fmtUsd(data.liquidation_totals.short_liquidated_usd)} tone="up" />
-              </div>
-            </div>
-            <div className="tbl-wrap">
-              <table className="tbl">
-                <thead><tr><th>Time (UTC)</th><th>Symbol</th><th>Side</th><th className="r">Price</th><th className="r">Qty</th><th className="r">Notional</th></tr></thead>
-                <tbody>
-                  {liqs.slice(0, 100).map((t, i) => (
-                    <tr key={i}>
-                      <td className="mono muted">{fmtClock(Number(t.ts_ms))}</td>
-                      <td>{String(t.symbol)}</td>
-                      <td><span className={`chip ${String(t.side) === "SELL" ? "chip-short" : "chip-long"}`}>{String(t.side)}</span></td>
-                      <td className="r mono">{fmtNum(Number(t.price))}</td>
-                      <td className="r mono">{fmtNum(Number(t.qty), 4)}</td>
-                      <td className="r mono">{fmtUsd(Number(t.notional_usd))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="panel-body" style={{ paddingTop: 0 }}>
-              <span className="caption">SELL = long liquidated (forced sell); BUY = short liquidated (forced buy). Spikes = cascade in progress.</span>
-            </div>
-          </>
-        ) : (
-          <div className="panel-body">
-            {wsAlive.length > 0 ? (
-              <p style={{ margin: 0, color: "var(--text-2)" }}>
-                Streams are connected and subscribed but no liquidation events have arrived yet (
-                {wsAlive.map((h) => `${h.source}: ${h.detail ?? "ok"}`).join("; ")}). Liquidations are event-driven
-                and sparse in quiet markets; some environments filter WebSocket pushes while REST works — the
-                live whale tape above is REST-based either way.
-              </p>
-            ) : (
-              <p style={{ margin: 0, color: "var(--text-2)" }}>
-                No liquidations recorded and no healthy WS stream (`binance_ws_liquidations` / `bybit_ws_liquidations`
-                in Collector Health). Start it with <span className="mono">python -m tracker.ws_liquidations</span>.
-              </p>
-            )}
-          </div>
         )}
       </Panel>
 

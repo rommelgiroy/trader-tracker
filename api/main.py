@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from tracker.backtest import run_backtest
-from tracker.clients import BinanceClient
+from tracker.ccxt_client import CcxtClient
 from tracker.config import Config
 from tracker.db import Store
 from tracker.collector import FIELD_BUILDERS, merge_shaped, shape_rows
@@ -30,7 +30,7 @@ from tracker.tradeplan import generate_trade_plan
 
 CFG = Config.load()
 STORE = Store(CFG.db_path)
-BINANCE = BinanceClient()
+BINANCE = CcxtClient()
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 
@@ -296,26 +296,16 @@ def whales(symbol: str | None = None, live_limit: int = Query(500, ge=50, le=100
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"Binance aggTrades fetch failed: {e}")
     stored = STORE.query("SELECT * FROM large_trades ORDER BY ts_ms DESC LIMIT 200")
-    liqs = STORE.query("SELECT * FROM liquidations ORDER BY ts_ms DESC LIMIT 200")
-    long_liq = sum(r["notional_usd"] or 0 for r in liqs if r.get("side") == "SELL")
-    short_liq = sum(r["notional_usd"] or 0 for r in liqs if r.get("side") == "BUY")
     hl_positions = STORE.query("SELECT * FROM hl_positions ORDER BY ts_ms DESC LIMIT 100")
     hl_latest = STORE.query(
         "SELECT symbol, mark_price, funding_rate, open_interest, oi_value_usd, MAX(ts_ms) AS ts_ms "
         "FROM venue_snapshots WHERE venue='hyperliquid' GROUP BY symbol ORDER BY symbol")
-    ws_health = STORE.query(
-        "SELECT source, ok, detail, ts_ms FROM collector_health "
-        "WHERE source IN ('binance_ws_liquidations','bybit_ws_liquidations') ORDER BY ts_ms DESC LIMIT 4")
     return {
         "symbol": sym,
         "live_largest": live,
         "stored_large_trades": stored,
-        "liquidations": liqs,
-        "liquidation_totals": {"long_liquidated_usd": long_liq, "short_liquidated_usd": short_liq,
-                               "count": STORE.counts()["liquidations"]},
         "hl_positions": hl_positions,
         "hl_latest": hl_latest,
-        "ws_health": ws_health,
         "threshold_usd": CFG.large_trade_usd,
     }
 

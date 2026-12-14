@@ -221,6 +221,30 @@ class TestFundingAttach(unittest.TestCase):
 
 
 class TestMerge(unittest.TestCase):
+    def test_ccxt_symbol_conversions(self):
+        from tracker.ccxt_client import (hyperliquid_symbol, to_ccxt_symbol,
+                                         to_legacy_symbol)
+        self.assertEqual(to_ccxt_symbol("BTCUSDT"), "BTC/USDT:USDT")
+        self.assertEqual(to_ccxt_symbol("BTC/USDT:USDT"), "BTC/USDT:USDT")
+        self.assertEqual(to_legacy_symbol("BTC/USDT:USDT"), "BTCUSDT")
+        self.assertEqual(to_legacy_symbol("ETH/USDT:USDT"), "ETHUSDT")
+        self.assertEqual(hyperliquid_symbol("BTCUSDT"), "BTC/USDC:USDC")
+        self.assertEqual(to_legacy_symbol(to_ccxt_symbol("SOLUSDT")), "SOLUSDT")
+
+    def test_ccxt_row_normalizers(self):
+        from tracker.ccxt_client import _norm_ohlcv, _norm_trade
+        ks = _norm_ohlcv([[1000, 1.0, 2.0, 0.5, 1.5, 10.0]])
+        self.assertEqual(ks, [{"ts_ms": 1000, "open": 1.0, "high": 2.0,
+                               "low": 0.5, "close": 1.5, "volume": 10.0}])
+        t = _norm_trade({"timestamp": 5, "price": 100.0, "amount": 2.0, "id": "42",
+                         "side": "buy", "info": {"m": True}}, "BTCUSDT")
+        self.assertEqual(t["notional_usd"], 200.0)
+        self.assertTrue(t["is_buyer_maker"])
+        self.assertEqual(t["agg_trade_id"], 42)
+        t2 = _norm_trade({"timestamp": 6, "price": 50.0, "amount": 1.0, "id": "7",
+                          "side": "sell", "info": {}}, "BTCUSDT")
+        self.assertTrue(t2["is_buyer_maker"])  # sell-side taker -> buyer was maker
+
     def test_shape_and_merge(self):
         raw_oi = [{"timestamp": 300_000, "sumOpenInterest": "10", "sumOpenInterestValue": "1000"},
                   {"timestamp": 600_000, "sumOpenInterest": "11", "sumOpenInterestValue": "1100"}]

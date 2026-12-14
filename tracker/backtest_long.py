@@ -15,8 +15,8 @@ trade-plan levels from ``tracker.tradeplan.generate_trade_plan`` and the same
 staged-exit / cost simulation as ``tracker.backtest.simulate_trade``
 (stop wins same-candle ties, round-trip cost deducted in R).
 
-Data: Binance USD-M 15m klines paginated from the public REST API, cached as
-CSV under ``data/`` (gitignored) so re-runs are offline and auditable.
+Data: Binance USD-M 15m klines via **CCXT** (`fetch_ohlcv`), paginated and
+cached as CSV under ``data/`` (gitignored) so re-runs are offline and auditable.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from pathlib import Path
 
 from .backtest import (_sequential, _stats, apply_entry_confirm, ema_series,
                        filter_disabled_kinds, find_retest_entry, simulate_trade, trend_gate_ok)
-from .clients import BinanceClient
+from .ccxt_client import CcxtClient, to_ccxt_symbol
 from .config import Config, Thresholds
 from .signals import detect_sweep
 from .tradeplan import generate_trade_plan
@@ -54,7 +54,8 @@ def _iso(ts_ms: int) -> str:
 # Data fetch / cache
 # --------------------------------------------------------------------------
 
-def _fetch_range(client: BinanceClient, symbol: str, start_ms: int, end_ms: int) -> list[dict]:
+def _fetch_range(client: CcxtClient, symbol: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Paginate CCXT fetch_ohlcv (1500-candle pages) over [start_ms, end_ms]."""
     out: list[dict] = []
     start = start_ms
     while start <= end_ms:
@@ -90,9 +91,10 @@ def _save_cache(path: Path, ks: list[dict]) -> None:
 
 
 def fetch_klines(symbol: str, start_ms: int, end_ms: int, cache_path: Path,
-                 client: BinanceClient | None = None, refresh: bool = False) -> list[dict]:
-    """Candles in [start_ms, end_ms] (open times), fetching only missing ranges."""
-    client = client or BinanceClient()
+                 client: CcxtClient | None = None, refresh: bool = False) -> list[dict]:
+    """Candles in [start_ms, end_ms] (open times), fetching only missing ranges via CCXT."""
+    client = client or CcxtClient()
+    client.ensure_symbol(symbol)  # fail fast on unknown symbols; loads markets once
     ks: list[dict] = []
     if cache_path.exists() and not refresh:
         ks = _load_cache(cache_path)

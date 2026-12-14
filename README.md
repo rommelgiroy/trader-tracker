@@ -27,14 +27,22 @@ True liquidation price levels are **not published** anywhere free. The Liquidity
 Map's liquidation clusters are an explicit *estimate* (OI distributed across the
 recent range by volume) — labeled as such in the UI.
 
-## Data sources (all free, no API keys)
+## Data sources (all free, no API keys) — via CCXT
 
-- **Binance USDⓈ-M Futures** (primary): OI history, global/top-account/top-position
-  L/S ratios, taker ratio, funding/mark, 15m klines, aggTrades — REST, 5m buckets
-- **Bybit v5** (cross-check): ticker OI/funding/mark. (Its L/S endpoint returned
-  empty in testing; code tolerates that.)
-- **Hyperliquid** (public): per-coin OI/funding/mark + optional per-wallet state/fills
-- **Binance WebSocket `!forceOrder@arr`** (optional, needs `websockets`): live liquidations
+All exchange data flows through **[CCXT](https://github.com/ccxt/ccxt)**
+(`tracker/ccxt_client.py`; unified `fetch_ohlcv` / `fetch_trades` /
+`fetch_ticker(s)` / `fetch_open_interest(_history)` /
+`fetch_funding_rate(_history)` / `fetch_long_short_ratio_history`, plus
+CCXT implicit calls for the Binance positioning ratios CCXT does not unify).
+The old hand-rolled urllib clients were removed.
+
+- **Binance USDⓈ-M Futures** (`binanceusdm`, primary): OI history,
+  global/top-account/top-position L/S ratios, taker ratio, funding/mark,
+  15m klines, aggTrades — 5m buckets
+- **Bybit** (`bybit`, cross-check): ticker OI/funding/mark. (Its L/S endpoint
+  returned empty in testing; code tolerates that.)
+- **Hyperliquid** (`hyperliquid`, public): per-coin OI/funding/mark + optional
+  per-wallet positions via `fetch_positions`
 
 Config: `config.toml` — symbols, thresholds, whale trade size, watch wallets.
 
@@ -47,8 +55,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-The collectors, signal engine and tests use only the standard library, so they
-run even before `pip install` finishes.
+The signal engine, backtester and tests use only the standard library; the
+collectors additionally need CCXT (`pip install -r requirements.txt`, step above).
 
 ## Run
 
@@ -63,12 +71,6 @@ python -m tracker.collector
 streamlit run app.py
 ```
 
-Optional, in a third terminal: live liquidations feed
-
-```bash
-python -m tracker.ws_liquidations
-```
-
 ## Web app (React + FastAPI) — recommended UI
 
 A full rebuild of the dashboard as a proper web app: design system in
@@ -77,7 +79,7 @@ in `api/main.py` serving the same SQLite store, collector and signal engine.
 Streamlit remains available as a fallback.
 
 ```bash
-# terminal 1-2: collector (+ optional ws_liquidations) as above
+# terminal 1-2: collector as above
 
 # terminal 3: API + built frontend on :8000
 pip install -r requirements.txt
@@ -250,14 +252,13 @@ Findings (sequential view):
 ```
 config.toml            symbols, thresholds, HL watch wallets
 tracker/
-  clients.py           Binance / Bybit / Hyperliquid public REST (stdlib urllib)
+  ccxt_client.py       CCXT data layer (binanceusdm / bybit / hyperliquid, no API keys)
   collector.py         polling + backfill + signal firing (python -m tracker.collector)
   db.py                SQLite store (snapshots, klines, trades, liquidations, signals)
   signals.py           fade scoring, sweep & OI-flush detection (pure, unit-tested)
   liquidity.py         swing pools + estimated liquidation clusters
   tradeplan.py         entry/SL/TP/position-size generator (structure + ATR + pools, min-risk floor)
   backtest.py          causal backtest over stored history (CLI + API)
-  ws_liquidations.py   optional live liquidation stream
 app.py                 Streamlit dashboard
 tests/test_tracker.py  stdlib unittest suite
 data/tracker.db        created on first run (gitignored)

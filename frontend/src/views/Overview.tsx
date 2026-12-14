@@ -29,7 +29,6 @@ export default function Overview({ symbol, setSymbol, goDeepDive }: Props) {
         <Stat label="Active fade signals" value={activeFades} tone={activeFades ? "down" : undefined}
           sub={activeFades ? "crowd extremes right now" : "none at threshold ≥40"} />
         <Stat label="Whale prints stored" value={(counts.large_trades ?? 0).toLocaleString()} sub="collector whale tape" />
-        <Stat label="Liquidations recorded" value={(counts.liquidations ?? 0).toLocaleString()} sub="WS stream (Bybit + Binance)" />
       </div>
 
       <Panel title="Positioning by symbol" flush

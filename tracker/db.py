@@ -52,15 +52,6 @@ CREATE TABLE IF NOT EXISTS large_trades (
     agg_trade_id INTEGER,
     PRIMARY KEY (symbol, agg_trade_id)
 );
-CREATE TABLE IF NOT EXISTS liquidations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol TEXT NOT NULL,
-    ts_ms INTEGER NOT NULL,
-    side TEXT,            -- side of the liquidation order: SELL = long liquidated, BUY = short liquidated
-    price REAL,
-    qty REAL,
-    notional_usd REAL
-);
 CREATE TABLE IF NOT EXISTS hl_positions (
     address TEXT NOT NULL,
     coin TEXT NOT NULL,
@@ -203,16 +194,6 @@ class Store:
             self.conn.commit()
         return len(data)
 
-    def insert_liquidations(self, rows: list[dict]) -> int:
-        if not rows:
-            return 0
-        sql = "INSERT INTO liquidations(symbol, ts_ms, side, price, qty, notional_usd) VALUES (?,?,?,?,?,?)"
-        data = [(r["symbol"], r["ts_ms"], r.get("side"), r.get("price"), r.get("qty"), r.get("notional_usd")) for r in rows]
-        with self._lock:
-            self.conn.executemany(sql, data)
-            self.conn.commit()
-        return len(data)
-
     def upsert_hl_positions(self, rows: list[dict], ts_ms: int | None = None) -> int:
         if not rows:
             return 0
@@ -348,6 +329,6 @@ class Store:
 
     def counts(self) -> dict[str, int]:
         out = {}
-        for t in ("snapshots", "klines", "venue_snapshots", "large_trades", "liquidations", "hl_positions", "signals", "trade_plans"):
+        for t in ("snapshots", "klines", "venue_snapshots", "large_trades", "hl_positions", "signals", "trade_plans"):
             out[t] = self.query(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"]
         return out

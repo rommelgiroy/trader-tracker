@@ -19,7 +19,7 @@ const NAV: Array<{ id: View; label: string; icon: (p: { size?: number }) => Reac
   { id: "top10", label: "Top 10", icon: RankIcon, hint: "Ranked majors by open interest, volume, fade score" },
   { id: "symbol", label: "Symbol", icon: CandleIcon, hint: "Price, positioning flows, live signals" },
   { id: "planner", label: "Trade Planner", icon: CrosshairIcon, hint: "Entry, stop, targets, size" },
-  { id: "whales", label: "Whales & Large Trades", icon: WavesIcon, hint: "Whale tape, liquidations, Hyperliquid" },
+  { id: "whales", label: "Whales & Large Trades", icon: WavesIcon, hint: "Whale tape and Hyperliquid" },
   { id: "liquidity", label: "Liquidity Map", icon: LayersIcon, hint: "Pools and estimated liquidation clusters" },
   { id: "backtest", label: "Backtest", icon: HistoryIcon, hint: "Causal backtest of the fade/sweep strategy over stored history" },
   { id: "signals", label: "Signal Log", icon: ActivityIcon, hint: "Paper-validation record" },

@@ -1,6 +1,6 @@
-"""Collector: polls Binance futures/data (primary), Bybit + Hyperliquid
-(cross-checks), merges 5m-aligned rows into snapshots, stores klines and
-whale-sized trades, then runs the signal engine.
+"""Collector: polls Binance futures/data via CCXT (primary), Bybit +
+Hyperliquid via CCXT (cross-checks), merges 5m-aligned rows into snapshots,
+stores klines and whale-sized trades, then runs the signal engine.
 
 Usage:
   python -m tracker.collector --backfill   # pull history first (7d default)
@@ -14,7 +14,7 @@ import bisect
 import logging
 import time
 
-from .clients import BinanceClient, BybitClient, HyperliquidClient
+from .ccxt_client import BYBIT_ID, EXCHANGE_ID, HYPERLIQUID_ID, CcxtClient
 from .alerts import check_entry_alerts
 from .config import Config
 from .db import Store
@@ -142,9 +142,9 @@ class Collector:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.store = Store(cfg.db_path)
-        self.binance = BinanceClient()
-        self.bybit = BybitClient()
-        self.hl = HyperliquidClient()
+        self.binance = CcxtClient(EXCHANGE_ID)
+        self.bybit = CcxtClient(BYBIT_ID)
+        self.hl = CcxtClient(HYPERLIQUID_ID)
 
     # -- Binance ------------------------------------------------------------
     def fetch_binance_snapshots(self, symbol: str, start_ms=None, end_ms=None, limit=PAGE) -> list[dict]:
@@ -229,20 +229,12 @@ class Collector:
             time.sleep(0.15)
         log.info("%s backfill: %d snapshots, %d klines", symbol, total, k_total)
 
-    # -- other venues --------------------------------------------------------
+    # -- other venues (CCXT unified ticker/OI/funding) -----------------------
     def collect_bybit(self, symbol: str):
         try:
-            t = self.bybit.tickers(symbol)
-            if t:
-                oi = float(t["openInterest"]) if t.get("openInterest") else None
-                mark = float(t["markPrice"]) if t.get("markPrice") else None
-                self.store.upsert_venue_snapshots([{
-                    "symbol": symbol, "venue": "bybit", "ts_ms": int(time.time() * 1000),
-                    "mark_price": mark,
-                    "funding_rate": float(t["fundingRate"]) if t.get("fundingRate") else None,
-                    "open_interest": oi,
-                    "oi_value_usd": oi * mark if (oi and mark) else None,
-                }])
+            row = self.bybit.venue_ticker(symbol)
+            if row:
+                self.store.upsert_venue_snapshots([row])
             self.store.record_health("bybit", True)
         except Exception as e:  # noqa: BLE001
             self.store.record_health("bybit", False, str(e))
@@ -250,27 +242,25 @@ class Collector:
 
     def collect_hyperliquid(self):
         try:
-            ctxs = self.hl.meta_and_asset_ctxs()
             rows = []
             now = int(time.time() * 1000)
             for sym in self.cfg.symbols:
-                coin = self.cfg.hl_coin(sym)
-                c = ctxs.get(coin)
-                if c:
-                    rows.append({
-                        "symbol": sym, "venue": "hyperliquid", "ts_ms": now,
-                        "mark_price": c["mark_price"],
-                        # HL funding is hourly; convert to 8h-equivalent for comparability
-                        "funding_rate": c["funding_rate_hourly"] * 8 if c["funding_rate_hourly"] is not None else None,
-                        "open_interest": c["open_interest"],
-                        "oi_value_usd": c["open_interest"] * c["mark_price"]
-                        if c["open_interest"] and c["mark_price"] else None,
-                    })
+                try:
+                    row = self.hl.venue_ticker(sym)
+                except Exception:  # noqa: BLE001 - one bad symbol must not kill the sweep
+                    continue
+                if row:
+                    row = dict(row)
+                    # HL funding is hourly; convert to 8h-equivalent for comparability
+                    if row.get("funding_rate") is not None:
+                        row["funding_rate"] = row["funding_rate"] * 8
+                    row["ts_ms"] = now
+                    rows.append(row)
             if rows:
                 self.store.upsert_venue_snapshots(rows)
             # configured whale wallets
             for addr in self.cfg.watch_addresses:
-                pos = self.hl.positions_for(addr)
+                pos = self.hl.hyperliquid_positions(addr)
                 if pos:
                     self.store.upsert_hl_positions(pos, now)
             self.store.record_health("hyperliquid", True)

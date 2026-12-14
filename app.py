@@ -15,7 +15,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from tracker.clients import BinanceClient
+from tracker.ccxt_client import CcxtClient
 from tracker.config import Config, ROOT
 from tracker.db import Store
 from tracker.liquidity import estimate_liquidation_clusters, liquidity_pools
@@ -47,7 +47,7 @@ def raw_conn():
 @st.cache_data(ttl=60, show_spinner=False)
 def live_largest_trades(symbol: str, limit: int = 500, top: int = 25) -> list[dict]:
     """Largest recent Binance aggTrades for a symbol, fetched live (cached 60s)."""
-    trades = BinanceClient().agg_trades(symbol, limit=limit)
+    trades = CcxtClient().agg_trades(symbol, limit=limit)
     trades.sort(key=lambda t: -t["notional_usd"])
     return trades[:top]
 
@@ -423,32 +423,6 @@ elif page == "Whales & Large Trades":
         st.dataframe(df[["time", "symbol", "price", "qty", "notional_usd", "side"]], use_container_width=True)
     else:
         st.info("No stored whale prints yet — the collector flags them each cycle (new adaptive rule); the live panel above always shows the current largest prints.")
-
-    liqs = store.query("SELECT * FROM liquidations ORDER BY ts_ms DESC LIMIT 200")
-    st.subheader("Liquidations — live WS stream")
-    if liqs:
-        df = pd.DataFrame(liqs)
-        df["time"] = df["ts_ms"].map(lambda t: time.strftime("%H:%M:%S", time.gmtime(t / 1000)))
-        long_liqs = df.loc[df["side"] == "SELL", "notional_usd"].sum()
-        short_liqs = df.loc[df["side"] == "BUY", "notional_usd"].sum()
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Longs liquidated (last 200)", f"${long_liqs:,.0f}")
-        m2.metric("Shorts liquidated (last 200)", f"${short_liqs:,.0f}")
-        m3.metric("Total in DB", f"{counts.get('liquidations', 0):,}")
-        st.dataframe(df[["time", "symbol", "side", "price", "qty", "notional_usd"]], use_container_width=True)
-        st.caption("Side SELL = long liquidated (forced sell); BUY = short liquidated (forced buy). Spikes = cascade in progress.")
-    else:
-        ws_health = store.query("SELECT source, ok, detail FROM collector_health WHERE source IN ('binance_ws_liquidations','bybit_ws_liquidations') ORDER BY ts_ms DESC LIMIT 2")
-        alive = [h for h in ws_health if h["ok"]]
-        if alive:
-            streams = "; ".join(f"{h['source']}: {h['detail'] or 'ok'}" for h in alive)
-            st.caption("Liquidation streams are connected and subscribed but no liquidation events have "
-                       f"arrived yet ({streams}; see Collector Health). Liquidations are event-driven and "
-                       "can be sparse in quiet markets. In some environments WebSocket pushes are filtered "
-                       "while REST works — the live whale tape above is REST-based and fully functional regardless.")
-        else:
-            st.caption("No liquidations recorded yet. Start `python -m tracker.ws_liquidations` alongside the collector "
-                       "(`binance_ws_liquidations` health will appear on the Collector Health page).")
 
     hlpos = store.query("SELECT * FROM hl_positions ORDER BY ts_ms DESC LIMIT 100")
     st.subheader("Hyperliquid — whale wallets & market-wide OI")

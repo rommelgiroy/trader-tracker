@@ -1,8 +1,8 @@
+ccxt>=4.5
 streamlit>=1.30
 pandas>=2.0
 plotly>=5.20
-websockets>=12.0
 fastapi>=0.110
 uvicorn>=0.29
-# Core collectors/signals/tests use only the Python standard library.
+# All exchange data flows through CCXT (tracker/ccxt_client.py); no API keys.
 # Web app API: uvicorn api.main:app --port 8000 (see README).
