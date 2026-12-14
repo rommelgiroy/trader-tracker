@@ -86,6 +86,9 @@ export const api = {
   backtest: (fresh = false) => getJson<BacktestData>(`/api/backtest${fresh ? "?fresh=1" : ""}`),
   orderBook: (symbol: string, venue: string, limit: number) =>
     getJson<OrderBookData>(`/api/orderbook?symbol=${encodeURIComponent(symbol)}&venue=${encodeURIComponent(venue)}&limit=${limit}`),
+  klines: (symbol: string, interval: string, limit = 400) =>
+    getJson<{ symbol: string; interval: string; klines: Kline[] }>(
+      `/api/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`),
   signals: () => getJson<{ signals: SignalLogRow[] }>("/api/signals"),
   health: () => getJson<HealthData>("/api/collector-health"),
   createPlan: (body: PlanRequest) => postJson<TradePlan>("/api/trade-plan", body),
@@ -96,7 +99,8 @@ export const api = {
   savePlan: (body: PlanRequest) => postJson<{ id: number; plan: TradePlan }>("/api/trade-plans", body),
   listPlans: () => getJson<{ plans: SavedPlan[] }>("/api/trade-plans"),
   deletePlan: (id: number) => delJson<{ ok: boolean; deleted: number }>(`/api/trade-plans/${id}`),
-  ticker: (symbol: string) => getJson<TickerData>(`/api/symbols/${encodeURIComponent(symbol)}/ticker`),
+  ticker: (symbol: string, interval?: string) =>
+    getJson<TickerData>(`/api/symbols/${encodeURIComponent(symbol)}/ticker${interval ? `?interval=${encodeURIComponent(interval)}` : ""}`),
   alerts: () => getJson<{ alerts: AlertRow[]; unread: number }>("/api/alerts"),
   markAlertsRead: (ids?: number[]) => postJson<{ ok: boolean; updated: number }>("/api/alerts/read", { ids: ids ?? null }),
 };
@@ -115,6 +119,16 @@ export interface OrderBookData {
   bid_notional_usd: number; ask_notional_usd: number; imbalance_pct: number | null;
   walls_bids: BookWall[]; walls_asks: BookWall[];
 }
+/** One aggTrade print from the live tape (backend norm_agg_trade). */
+export interface TapeTrade {
+  id: number | null; ts_ms: number; price: number; qty: number;
+  notional: number; side: "buy" | "sell"; is_buyer_maker: boolean;
+}
+/** Messages on /ws/orderbook (tracker/book_stream.py relay). */
+export type BookStreamMessage =
+  | { type: "book"; book: OrderBookData }
+  | { type: "trades"; trades: TapeTrade[] }
+  | { type: "status"; state: "syncing" | "live" | "resync" | "reconnecting" };
 export interface SignalLogRow extends Signal { next_close?: number | null; fwd_move_pct?: number | null; }
 export interface MarketMover { symbol: string; last_price: number; price_change_pct: number; quote_volume_usd: number; tracked: boolean; }
 export interface BtStats { trades: number; win_rate_pct: number; avg_r_net: number; total_r_net: number; total_r_gross: number; profit_factor: number | null; max_drawdown_r: number; avg_hold_candles: number; }
@@ -133,7 +147,7 @@ export interface BacktestData extends BtDataset {
   sequential: BtDataset; computed_at: number;
 }
 export interface TickerData {
-  symbol: string; ts_ms: number; price: number; candle: Kline; prev_close: number; live: boolean;
+  symbol: string; interval?: string; ts_ms: number; price: number; candle: Kline; prev_close: number; live: boolean;
 }
 export interface AlertRow {
   id: number; ts_ms: number; plan_id?: number | null; symbol: string; kind: string;

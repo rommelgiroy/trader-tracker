@@ -44,11 +44,6 @@ def raw_conn():
     return conn
 
 
-@st.cache_data(ttl=5, show_spinner=False)
-def live_order_book(symbol: str, venue: str, limit: int) -> dict:
-    """Live L2 order book via CCXT fetch_order_book (cached 5s)."""
-    return CcxtClient(venue).order_book(symbol, limit=limit)
-
 
 store = get_store()
 if store is None:
@@ -62,7 +57,7 @@ if counts["snapshots"] == 0:
     st.warning("Database exists but has no snapshots yet. Run `python -m tracker.collector --backfill`, then refresh.")
     st.stop()
 
-page = st.sidebar.radio("Page", ["Overview", "Symbol Deep-Dive", "Trade Planner", "Order Book",
+page = st.sidebar.radio("Page", ["Overview", "Symbol Deep-Dive", "Trade Planner",
                                  "Liquidity Heatmap", "Signal Log", "Collector Health"])
 st.sidebar.caption(f"DB rows: {counts}")
 if st.sidebar.button("↻ Refresh data"):
@@ -381,50 +376,6 @@ elif page == "Trade Planner":
                          "stop_loss", "tp1", "tp2", "tp3", "qty", "notional_usd"]], use_container_width=True)
     else:
         st.caption("No saved plans yet — generate one above and click Save.")
-
-# --------------------------------------------------------------------------
-elif page == "Order Book":
-    st.header("Order book")
-    import pandas as pd
-    ob_sym = st.sidebar.selectbox("Symbol", cfg.symbols, key="ob_sym")
-    venue_label = st.sidebar.selectbox("Venue", ["Binance USDM", "Bybit", "Hyperliquid"], key="ob_venue")
-    venue_id = {"Binance USDM": "binanceusdm", "Bybit": "bybit", "Hyperliquid": "hyperliquid"}[venue_label]
-    ob_limit = st.sidebar.selectbox("Levels", [20, 50, 100, 500], index=2, key="ob_limit")
-
-    st.caption("Live L2 depth via CCXT fetch_order_book (cached 5s). Displayed liquidity can vanish "
-               "instantly (cancels/spoofing) — book imbalance is a snapshot, not a direction guarantee.")
-    try:
-        book = live_order_book(ob_sym, venue_id, ob_limit)
-    except Exception as e:  # noqa: BLE001
-        st.warning(f"Order book fetch failed for {venue_label} {ob_sym} ({e}).")
-        book = None
-
-    if book:
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Best bid", f"{book['best_bid']:,.0f}" if book.get("best_bid") else "—")
-        m2.metric("Best ask", f"{book['best_ask']:,.0f}" if book.get("best_ask") else "—")
-        m3.metric("Spread", f"{book['spread']:,.0f}" if book.get("spread") is not None else "—",
-                  f"{book['spread_pct']:.3f}%" if book.get("spread_pct") is not None else None)
-        m4.metric("Mid", f"{book['mid_price']:,.0f}" if book.get("mid_price") else "—")
-        m5.metric("Imbalance (bid %)", f"{book['imbalance_pct']:.1f}%" if book.get("imbalance_pct") is not None else "—",
-                  f"bid ${book['bid_notional_usd']:,.0f} · ask ${book['ask_notional_usd']:,.0f}")
-
-        show_n = min(ob_limit, 25)
-        col_a, col_b = st.columns(2)
-        with col_a:
-            st.subheader("Asks")
-            asks = list(reversed(book["asks"][:show_n]))
-            st.dataframe(pd.DataFrame(asks, columns=["price", "qty", "notional", "cumulative"]) if asks
-                         else pd.DataFrame(columns=["price", "qty", "notional", "cumulative"]),
-                         use_container_width=True)
-        with col_b:
-            st.subheader("Bids")
-            bids = book["bids"][:show_n]
-            st.dataframe(pd.DataFrame(bids, columns=["price", "qty", "notional", "cumulative"]) if bids
-                         else pd.DataFrame(columns=["price", "qty", "notional", "cumulative"]),
-                         use_container_width=True)
-        st.caption(f"Snapshot {time.strftime('%H:%M:%SZ', time.gmtime(book['timestamp'] / 1000))} · "
-                   f"{venue_label} · top {show_n} levels per side in ladder (stats use full depth).")
 
 # --------------------------------------------------------------------------
 elif page == "Liquidity Heatmap":

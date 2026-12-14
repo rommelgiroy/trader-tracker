@@ -10,16 +10,18 @@ Dev:  frontend runs on Vite :5173 and proxies /api here.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from tracker.backtest import run_backtest
+from tracker.book_stream import BOOK_FEEDS
 from tracker.ccxt_client import BYBIT_ID, EXCHANGE_ID, HYPERLIQUID_ID, CcxtClient
 from tracker.config import Config
 from tracker.db import Store
@@ -52,6 +54,7 @@ app.add_middleware(
 
 _live_cache: dict[str, tuple[float, list[dict]]] = {}
 _orderbook_cache: dict[tuple, tuple[float, dict]] = {}
+_klines_cache: dict[tuple, tuple[float, dict]] = {}
 _liquidity_cache: dict[tuple, tuple[float, dict]] = {}
 
 
@@ -157,37 +160,43 @@ def _latest_venue(symbol: str) -> list[dict]:
         "FROM venue_snapshots WHERE symbol=? GROUP BY venue", (symbol,))
 
 
-_ticker_cache: dict[str, tuple[float, dict]] = {}
+_ticker_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 
 
 @app.get("/api/symbols/{symbol}/ticker")
-def ticker(symbol: str):
+def ticker(symbol: str, interval: str | None = None):
     """Live current-candle snapshot for chart ticking (Binance klines, 3s cache;
-    falls back to the latest stored kline if the live fetch fails)."""
+    falls back to the latest stored kline if the live fetch fails). The
+    interval defaults to the collector's stored interval (15m); charts on
+    other timeframes pass theirs so the forming candle ticks at that spacing."""
     _validate_symbol(symbol)
+    iv = interval or CFG.kline_interval
+    if iv not in KLINE_INTERVALS:
+        raise HTTPException(422, f"unknown interval {iv!r}; valid: {sorted(KLINE_INTERVALS)}")
     now = time.time()
-    hit = _ticker_cache.get(symbol)
+    key = (symbol, iv)
+    hit = _ticker_cache.get(key)
     if hit and now - hit[0] < 3:
         return hit[1]
     payload = None
     try:
-        ks = BINANCE.klines(symbol, CFG.kline_interval, limit=2)
+        ks = BINANCE.klines(symbol, iv, limit=2)
         if ks:
             last = ks[-1]
-            payload = {"symbol": symbol, "ts_ms": int(now * 1000), "price": last["close"],
+            payload = {"symbol": symbol, "interval": iv, "ts_ms": int(now * 1000), "price": last["close"],
                        "candle": last, "prev_close": ks[-2]["close"] if len(ks) > 1 else last["close"],
                        "live": True}
     except Exception:  # noqa: BLE001 - fall back to stored data below
         payload = None
     if payload is None:
-        ks = STORE.klines(symbol, CFG.kline_interval, limit=2)
+        ks = STORE.klines(symbol, iv, limit=2)
         if not ks:
-            raise HTTPException(404, f"no candle data for symbol {symbol}")
+            raise HTTPException(404, f"no candle data for symbol {symbol} at {iv}")
         last = ks[-1]
-        payload = {"symbol": symbol, "ts_ms": int(now * 1000), "price": last["close"],
+        payload = {"symbol": symbol, "interval": iv, "ts_ms": int(now * 1000), "price": last["close"],
                    "candle": last, "prev_close": ks[-2]["close"] if len(ks) > 1 else last["close"],
                    "live": False}
-    _ticker_cache[symbol] = (now, payload)
+    _ticker_cache[key] = (now, payload)
     return payload
 
 
@@ -305,6 +314,70 @@ def orderbook(symbol: str | None = None, venue: str = EXCHANGE_ID,
         raise HTTPException(502, f"order book fetch failed for {venue} {sym}: {e}")
     _orderbook_cache[key] = (now, payload)
     return payload
+
+
+KLINE_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"}
+
+
+@app.get("/api/klines")
+def klines(symbol: str | None = None, interval: str = "15m",
+           limit: int = Query(400, ge=10, le=1000)):
+    """Live candles for the Terminal chart windows (Binance USDM via CCXT
+    fetch_ohlcv — any interval, not just the collector's stored 15m).
+    Cached 8s in-process; the frontend polls so charts keep ticking."""
+    sym = symbol or CFG.symbols[0]
+    _validate_symbol(sym)
+    if interval not in KLINE_INTERVALS:
+        raise HTTPException(422, f"unknown interval {interval!r}; valid: {sorted(KLINE_INTERVALS)}")
+    key = (sym, interval, limit)
+    now = time.time()
+    hit = _klines_cache.get(key)
+    if hit and now - hit[0] < 8:
+        return hit[1]
+    try:
+        rows = BINANCE.klines(sym, interval=interval, limit=limit)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"klines fetch failed for {sym} {interval}: {e}")
+    payload = {"symbol": sym, "interval": interval, "klines": rows}
+    _klines_cache[key] = (now, payload)
+    return payload
+
+
+@app.websocket("/ws/orderbook")
+async def ws_orderbook(ws: WebSocket, symbol: str | None = None, venue: str = EXCHANGE_ID):
+    """Live cScalp-style DOM relay (Binance USDM only for now): throttled
+    normalized book snapshots + batched aggTrade tape, fed by one shared
+    upstream Binance WS per symbol (tracker/book_stream.py). Read-only —
+    no order placement, no API keys, nothing stored. The UI keeps the
+    REST endpoint above as fallback when the stream is stale."""
+    sym = symbol or CFG.symbols[0]
+    if venue != EXCHANGE_ID:
+        await ws.close(code=1008, reason=f"orderbook stream venue {venue!r} not supported yet; use {EXCHANGE_ID}")
+        return
+    if not _SYMBOL_RE.match(sym):
+        await ws.close(code=1008, reason=f"invalid symbol {sym!r}")
+        return
+    await ws.accept()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+    await BOOK_FEEDS.subscribe(sym, queue)
+
+    async def _watch_disconnect() -> None:
+        try:
+            while True:
+                await ws.receive_text()
+        except Exception:  # noqa: BLE001 - any receive failure = client gone
+            pass
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        while True:
+            msg = await queue.get()
+            await ws.send_json(msg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        watcher.cancel()
+        await BOOK_FEEDS.unsubscribe(sym, queue)
 
 
 @app.get("/api/market-movers")

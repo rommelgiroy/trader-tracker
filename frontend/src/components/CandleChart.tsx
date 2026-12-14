@@ -18,9 +18,18 @@ interface Props {
   showVolume?: boolean;
   /** Show the adjustment toolbar (timeframe/range/volume/indicators/height) + drag-resize handle. */
   adjustable?: boolean;
-  /** When set, poll the live ticker (2s) so the forming candle ticks and a close countdown shows. */
+  /** When set, poll the live ticker (4s) so the forming candle ticks and a close countdown shows. */
   liveSymbol?: string;
+  /** API interval for the live ticker candle (e.g. "1m", "4h"). Defaults to
+   *  the backend's 15m candle + this chart's own timeframe bucket for the
+   *  countdown. Terminal charts pass their selected timeframe so every
+   *  timeframe ticks at its own spacing. */
+  liveApiInterval?: string;
+  /** Show the trendline drawing tools (click two chart points per line). */
+  drawTools?: boolean;
 }
+
+type DrawPoint = { time: number; price: number };
 
 const UP = "#3fb68b", DOWN = "#e5534b";
 const PREFS_KEY = "tt-candlechart";
@@ -28,6 +37,11 @@ const PREFS_KEY = "tt-candlechart";
 type Tf = "15m" | "1H" | "4H";
 type Range = "1D" | "3D" | "7D" | "ALL";
 const TF_MS: Record<Tf, number> = { "15m": 0, "1H": 3_600_000, "4H": 4 * 3_600_000 };
+/** Bucket spacing per API interval, for live-candle countdowns. */
+const LIVE_INTERVAL_MS: Record<string, number> = {
+  "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+  "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "1d": 86_400_000,
+};
 const RANGE_MS: Record<Range, number> = { "1D": 86_400_000, "3D": 3 * 86_400_000, "7D": 7 * 86_400_000, "ALL": Infinity };
 const HEIGHT_PRESETS: Array<{ label: string; h: number }> = [
   { label: "S", h: 280 }, { label: "M", h: 440 }, { label: "L", h: 620 }, { label: "XL", h: 850 },
@@ -94,7 +108,10 @@ function aggregate(rows: Kline[], tf: Tf): Kline[] {
  * Adjustable: timeframe, visible range, volume/indicator toggles, height
  * presets + drag handle; prefs persist in localStorage. Zoom/pan survive
  * poll refreshes — the view only re-fits when timeframe/range/symbol changes. */
-export default function CandleChart({ klines, height = 420, priceLines = [], markers = [], showVolume = true, adjustable = true, liveSymbol }: Props) {
+const EMPTY_LINES: PriceLineSpec[] = [];
+const EMPTY_MARKERS: MarkerSpec[] = [];
+
+export default function CandleChart({ klines, height = 420, priceLines = EMPTY_LINES, markers = EMPTY_MARKERS, showVolume = true, adjustable = true, liveSymbol, liveApiInterval, drawTools = false }: Props) {
   const elRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -107,18 +124,29 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
   const linesRef = useRef<IPriceLine[]>([]);
   const linesSpecRef = useRef(priceLines);
   linesSpecRef.current = priceLines;
+  // Trendline drawing (click two points per segment; preview follows mouse)
+  const [drawMode, setDrawMode] = useState(false);
+  const drawModeRef = useRef(false);
+  drawModeRef.current = drawMode;
+  const [segments, setSegments] = useState<Array<[DrawPoint, DrawPoint]>>([]);
+  const pendingRef = useRef<DrawPoint | null>(null);
+  const previewRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const segmentSeriesRef = useRef<Array<ISeriesApi<"Line">>>([]);
   const markersRef = useRef(markers);
   markersRef.current = markers;
 
   const [prefs] = useState<Prefs>(() => (adjustable ? loadPrefs() : {}));
   const [chartHeight, setChartHeight] = useState<number>(prefs.h ?? height);
+  // Non-adjustable charts take their height from the parent panel (terminal
+  // chart panels resize/float from outside); sync when the prop changes.
+  useEffect(() => { if (!adjustable) setChartHeight(height); }, [height, adjustable]);
   const [tf, setTf] = useState<Tf>(prefs.tf ?? "15m");
   const [range, setRange] = useState<Range>(prefs.range ?? "ALL");
   const [volumeOn, setVolumeOn] = useState<boolean>(prefs.vol ?? showVolume);
-  const [ema20On, setEma20On] = useState<boolean>(prefs.ema20 ?? true);
-  const [ema50On, setEma50On] = useState<boolean>(prefs.ema50 ?? true);
-  const [rsiOn, setRsiOn] = useState<boolean>(prefs.rsi ?? true);
-  const [atrOn, setAtrOn] = useState<boolean>(prefs.atr ?? true);
+  const [ema20On, setEma20On] = useState<boolean>(prefs.ema20 ?? adjustable);
+  const [ema50On, setEma50On] = useState<boolean>(prefs.ema50 ?? adjustable);
+  const [rsiOn, setRsiOn] = useState<boolean>(prefs.rsi ?? adjustable);
+  const [atrOn, setAtrOn] = useState<boolean>(prefs.atr ?? adjustable);
   const [ema1Period, setEma1Period] = useState<number>(prefs.e1p ?? 20);
   const [ema2Period, setEma2Period] = useState<number>(prefs.e2p ?? 50);
   const [rsiPeriod, setRsiPeriod] = useState<number>(prefs.rsiP ?? 14);
@@ -176,14 +204,14 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
     const fetchTick = async () => {
       if (document.hidden) return;
       try {
-        const d = await api.ticker(liveSymbol);
+        const d = await api.ticker(liveSymbol, liveApiInterval);
         if (!cancelled) { livePriceRef.current = d.price; setLive({ price: d.price, prevClose: d.prev_close, candle: d.candle }); }
       } catch { /* next tick retries */ }
     };
     void fetchTick();
-    const id = window.setInterval(() => { void fetchTick(); }, 2000);
+    const id = window.setInterval(() => { void fetchTick(); }, 4000);
     return () => { cancelled = true; window.clearInterval(id); };
-  }, [liveSymbol]);
+  }, [liveSymbol, liveApiInterval]);
 
   const mergedKlines = useMemo<Kline[]>(() => {
     const c = live?.candle;
@@ -228,17 +256,53 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
     }, 0);
     candleRef.current = candle;
     markersApiRef.current = createSeriesMarkers(candle, []);
+    previewRef.current = chart.addSeries(LineSeries, { color: "#f2f5ff", lineWidth: 1 }, 0);
+    const pointFromParam = (param: { time?: Time; point?: { x: number; y: number } }): DrawPoint | null => {
+      if (param.time == null || !param.point) return null;
+      const price = candle.coordinateToPrice(param.point.y);
+      return price == null ? null : { time: Math.floor(param.time as number), price };
+    };
+    const onDrawClick = (param: { time?: Time; point?: { x: number; y: number } }) => {
+      if (!drawModeRef.current) return;
+      const pt = pointFromParam(param);
+      if (!pt) return;
+      if (!pendingRef.current) { pendingRef.current = pt; return; }
+      const a = pendingRef.current;
+      pendingRef.current = null;
+      previewRef.current?.setData([]);
+      const seg: [DrawPoint, DrawPoint] = a.time <= pt.time ? [a, pt] : [pt, a];
+      setSegments((prev) => [...prev.slice(-7), seg]);
+    };
+    const onDrawMove = (ev: MouseEvent) => {
+      const p = pendingRef.current;
+      if (!p || !drawModeRef.current || !elRef.current) return;
+      const rect = elRef.current.getBoundingClientRect();
+      const t = chart.timeScale().coordinateToTime(ev.clientX - rect.left);
+      const price = candle.coordinateToPrice(ev.clientY - rect.top);
+      if (t == null || price == null) return;
+      const cur = { time: Math.floor(t as number), price };
+      const pair = p.time <= cur.time ? [p, cur] : [cur, p];
+      previewRef.current?.setData(pair.map((x) => ({ time: x.time as UTCTimestamp, value: x.price })));
+    };
+    chart.subscribeClick(onDrawClick);
+    elRef.current.addEventListener("mousemove", onDrawMove);
     ema20Ref.current = chart.addSeries(LineSeries, { color: "#e8944a", lineWidth: 1, visible: ind.ema20On }, 0);
     ema50Ref.current = chart.addSeries(LineSeries, { color: "#5ea8ff", lineWidth: 1, visible: ind.ema50On }, 0);
-    chart.addPane(true); // pane 1: RSI
-    const rsi = chart.addSeries(LineSeries, {
-      color: "#b388ff", lineWidth: 1, visible: ind.rsiOn,
-      priceFormat: { type: "price", precision: 0, minMove: 1 },
-      autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
-    }, 1);
-    rsiRef.current = rsi; // 30/70 guide lines are (re)created by the guides effect below
-    chart.addPane(true); // pane 2: ATR
-    atrRef.current = chart.addSeries(LineSeries, { color: "#e86aa8", lineWidth: 1, visible: ind.atrOn }, 2);
+    // RSI/ATR panes exist only on adjustable charts. Terminal charts
+    // (adjustable=false) run with every indicator off, and even stretch-0
+    // panes still render as empty canvas strips stealing height from the
+    // candles — skip creating them so no stray canvases remain.
+    if (adjustable) {
+      chart.addPane(true); // pane 1: RSI
+      const rsi = chart.addSeries(LineSeries, {
+        color: "#b388ff", lineWidth: 1, visible: ind.rsiOn,
+        priceFormat: { type: "price", precision: 0, minMove: 1 },
+        autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
+      }, 1);
+      rsiRef.current = rsi; // 30/70 guide lines are (re)created by the guides effect below
+      chart.addPane(true); // pane 2: ATR
+      atrRef.current = chart.addSeries(LineSeries, { color: "#e86aa8", lineWidth: 1, visible: ind.atrOn }, 2);
+    }
     if (volumeOn) {
       const vol = chart.addSeries(HistogramSeries, { priceScaleId: "", priceFormat: { type: "volume" } }, 0);
       volRef.current = vol;
@@ -248,6 +312,10 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
 
     const onRangeChange = () => updateOverlayRef.current();
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+    const unsubscribeDraw = () => {
+      try { chart.unsubscribeClick(onDrawClick); } catch { /* already gone */ }
+      elRef.current?.removeEventListener("mousemove", onDrawMove);
+    };
     const ro = new ResizeObserver(() => {
       if (elRef.current) chart.resize(elRef.current.clientWidth, heightRef.current);
       updateOverlayRef.current();
@@ -255,10 +323,12 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
     if (elRef.current) ro.observe(elRef.current);
     return () => {
       ro.disconnect();
+      unsubscribeDraw();
       try { chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange); } catch { /* already gone */ }
       try { markersApiRef.current?.detach(); } catch { /* already gone */ }
       chart.remove();
       chartRef.current = null; candleRef.current = null; volRef.current = null;
+      previewRef.current = null; segmentSeriesRef.current = [];
       ema20Ref.current = null; ema50Ref.current = null; rsiRef.current = null; atrRef.current = null;
       markersApiRef.current = null;
     };
@@ -364,6 +434,29 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
     updateOverlayRef.current();
   }, [mergedKlines, priceLines, markers, tf, range, volumeOn, ema1Period, ema2Period, rsiPeriod, atrPeriod]);
 
+  // Trendline segments: one LineSeries per segment (rebuilt on change).
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    segmentSeriesRef.current.forEach((s) => { try { chart.removeSeries(s); } catch { /* stale */ } });
+    segmentSeriesRef.current = segments.map((seg) => {
+      const s = chart.addSeries(LineSeries, { color: "#f2f5ff", lineWidth: 1 }, 0);
+      s.setData(seg.map((p) => ({ time: p.time as UTCTimestamp, value: p.price })));
+      return s;
+    });
+  }, [segments, volumeOn]);
+
+  const toggleDraw = () => {
+    setDrawMode((v) => !v);
+    pendingRef.current = null;
+    previewRef.current?.setData([]);
+  };
+  const clearDrawings = () => {
+    setSegments([]);
+    pendingRef.current = null;
+    previewRef.current?.setData([]);
+  };
+
   const resetView = () => chartRef.current?.timeScale().fitContent();
 
   const onDragStart = (e: React.PointerEvent) => {
@@ -414,7 +507,7 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
   const setRsiUpperSafe = (v: number) => setRsiUpper(Math.min(99, Math.max(rsiLower + 1, v)));
   const setRsiLowerSafe = (v: number) => setRsiLower(Math.max(1, Math.min(rsiUpper - 1, v)));
 
-  const bucketMsEff = TF_MS[tf] || 900_000;
+  const bucketMsEff = (liveApiInterval ? LIVE_INTERVAL_MS[liveApiInterval] : undefined) || TF_MS[tf] || 900_000;
   const availCandles = Math.floor(mergedKlines.length / Math.max(1, Math.round(bucketMsEff / 900_000)));
   const warmupHint = (period: number) =>
     period > availCandles ? `needs ≥${period} candles — only ~${availCandles} at ${tf}` : null;
@@ -494,6 +587,13 @@ export default function CandleChart({ klines, height = 420, priceLines = [], mar
         {liveSymbol && overlay && (
           <div className="chart-countdown" style={{ left: overlay.x + 10, top: overlay.y }} title="Time until this candle closes">
             {countdown}
+          </div>
+        )}
+        {drawTools && (
+          <div className="chart-drawtools">
+            <button type="button" className={`btn${drawMode ? " btn-primary" : ""}`} onClick={toggleDraw}>Trend line</button>
+            <button type="button" className="btn" onClick={clearDrawings}>Clear lines</button>
+            {drawMode && <span className="caption">click two points on the chart</span>}
           </div>
         )}
       </div>

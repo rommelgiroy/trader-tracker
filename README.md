@@ -96,7 +96,7 @@ cd frontend && npm run build
 Views: Overview (positioning table + divergence chart + collector status),
 Symbol (candlestick/volume/pool markers, positioning small-multiples, live
 signals), Trade Planner (entry/SL/TPs/size with price-line chart, saved plans),
-Order Book (live L2 depth/spread/imbalance/walls via CCXT — Binance USDM, Bybit, Hyperliquid),
+Terminal (cScalp-style multi-window workspace: simultaneous DOM+tape+sparkline per instrument with paper trading),
 Liquidity Heatmap (CoinGlass-style estimated liquidation heat), Signal Log (paper-validation).
 
 One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m unittest discover tests -v`
@@ -106,7 +106,7 @@ One-off single cycle: `python -m tracker.collector --once` · Tests: `python -m 
 1. **Overview** — per-symbol fade score, funding, retail vs top-trader L/S, 24h divergence chart
 2. **Symbol Deep-Dive** — price/OI/funding/positioning charts + live signals with reasons
 3. **Trade Planner** — entry zone, stop loss (structure ± ATR buffer), TP1/TP2/TP3 (liquidity pools / R-multiples), position size from account + risk %; plans can be saved to the log. Saved plans are watched by the collector: when price returns to a plan's entry zone (±0.25×risk distance) after moving away, an **entry-hit alert** fires — bell badge + toast (and browser notification if granted) in the top bar; alerts persist in the DB and can be marked read from the bell panel
-4. **Order Book** — live L2 depth via CCXT `fetch_order_book` (venue switcher: Binance USDM / Bybit / Hyperliquid): best bid/ask, spread, mid, bid/ask imbalance, cumulative depth chart, bid/ask ladder with notional bars, largest wall levels. Snapshot-only (never stored), polled every 5s. (The collector still flags whale-sized trades into the DB in the background.)
+4. **Terminal** — cScalp-style workspace: a full-bleed navy grid of instrument windows (default BTC/ETH/SOL, add/remove any tracked symbol), each with tape-cluster bubbles, a dense size-tinted DOM ladder (click a row to place a paper limit, fills when touched), and $ lot presets over the same Binance WS relay. Windows can be **dragged to reorder** (grip in the tab strip) and **resized** (bottom-right corner; double-click resets) — order and sizes persist in localStorage. Each window has a **paper-trading panel** (size $, SL %, TP %; BUY fills at best ask / SELL at best bid, SL/TP auto-close on live mid, Close/Reverse); paper positions and the closed-trade log persist in browser localStorage only — no exchange orders, no API keys. Below the windows, candle chart windows (first 4 instruments) have **per-chart timeframe selection** (1m/5m/15m/1H/4H via live `GET /api/klines` polling, 15m also ticks via the live ticker).
 5. **Liquidity Heatmap** — CoinGlass-style estimated liquidation heatmap (time×price grid; side toggle all/long/short, leverage blended/10×/20×/50×, window 24h–30d; price-path overlay, hover values)
 6. **Signal Log** — every fired signal with its reasoning and a crude next-close move check
 7. **Collector Health** — per-source uptime/errors, row counts

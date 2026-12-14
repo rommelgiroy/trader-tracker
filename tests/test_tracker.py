@@ -327,6 +327,49 @@ class TestMerge(unittest.TestCase):
         self.assertIsNone(empty["best_bid"])
         self.assertIsNone(empty["imbalance_pct"])
 
+    def test_book_applier_snapshot_bridge_and_gap(self):
+        from tracker.book_stream import BookApplier
+        ap = BookApplier("BTCUSDT")
+        # events arriving before seeding are buffered, not applied
+        self.assertEqual(ap.feed_event({"U": 98, "u": 100, "pu": 97,
+                                        "b": [["100", "5"]], "a": []}), "buffered")
+        self.assertEqual(ap.feed_event({"U": 101, "u": 103, "pu": 100,
+                                        "b": [["100", "0"], ["99", "2"]],
+                                        "a": [["101", "3"]]}), "buffered")
+        self.assertTrue(ap.seed(100, [["100", "1"], ["98", "4"]], [["101", "1"]]))
+        self.assertTrue(ap.synced)
+        self.assertEqual(ap.last_update_id, 103)
+        self.assertNotIn(100.0, ap.bids)          # qty=0 removed the level
+        self.assertEqual(ap.bids[99.0], 2.0)
+        self.assertEqual(ap.asks[101.0], 3.0)
+        # chained event applies; a pu mismatch reports a gap for resync
+        self.assertEqual(ap.feed_event({"U": 104, "u": 104, "pu": 103,
+                                        "b": [], "a": []}), "applied")
+        self.assertEqual(ap.feed_event({"U": 106, "u": 106, "pu": 105,
+                                        "b": [], "a": []}), "gap")
+        book = ap.book()
+        self.assertEqual(book["best_bid"], 99.0)
+        self.assertEqual(book["best_ask"], 101.0)
+        self.assertEqual(book["nonce"], 104)
+
+    def test_book_applier_seed_without_bridge_fails(self):
+        from tracker.book_stream import BookApplier
+        ap = BookApplier("BTCUSDT")
+        self.assertFalse(ap.seed(100, [["100", "1"]], [["101", "1"]]))  # no buffered events
+        ap2 = BookApplier("BTCUSDT")
+        ap2.feed_event({"U": 105, "u": 106, "pu": 104, "b": [], "a": []})
+        self.assertFalse(ap2.seed(100, [["100", "1"]], [["101", "1"]]))  # U too far ahead
+
+    def test_norm_agg_trade_side(self):
+        from tracker.book_stream import norm_agg_trade
+        buy = norm_agg_trade({"a": 1, "p": "100.5", "q": "2", "T": 1234, "m": False})
+        self.assertEqual(buy["side"], "buy")       # taker bought
+        self.assertEqual(buy["notional"], 201.0)
+        sell = norm_agg_trade({"a": 2, "p": "100", "q": "1", "T": 1235, "m": True})
+        self.assertEqual(sell["side"], "sell")     # buyer was maker -> taker sold
+        self.assertTrue(sell["is_buyer_maker"])
+        self.assertIsNone(norm_agg_trade({"p": None, "q": "1"}))
+
     def test_shape_and_merge(self):
         raw_oi = [{"timestamp": 300_000, "sumOpenInterest": "10", "sumOpenInterestValue": "1000"},
                   {"timestamp": 600_000, "sumOpenInterest": "11", "sumOpenInterestValue": "1100"}]
@@ -336,6 +379,32 @@ class TestMerge(unittest.TestCase):
         self.assertEqual(merged[1]["open_interest"], 11.0)
         self.assertEqual(merged[1]["retail_long_short"], 2.0)
         self.assertEqual(merged[1]["retail_long_pct"], 66.0)
+
+
+class TestBookFeedLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_resubscribe_during_unsubscribe_gets_fresh_feed(self):
+        # Regression: unsubscribe used to await task cancellation BEFORE
+        # popping the feed, so a reload-time subscribe joined the dying
+        # feed, was orphaned when it was popped, and never got data again.
+        import asyncio
+        from tracker.book_stream import BookFeedManager
+
+        mgr = BookFeedManager()
+
+        async def fake_run(self_, feed):  # never connects; just parks
+            await asyncio.sleep(3600)
+        mgr._run = fake_run.__get__(mgr, BookFeedManager)
+
+        q1: asyncio.Queue = asyncio.Queue()
+        feed1 = await mgr.subscribe("ETHUSDT", q1)
+        await mgr.unsubscribe("ETHUSDT", q1)
+        q2: asyncio.Queue = asyncio.Queue()
+        feed2 = await mgr.subscribe("ETHUSDT", q2)  # immediately, mid-cancellation
+        self.assertIsNot(feed2, feed1)
+        self.assertIn(q2, feed2.subscribers)
+        self.assertIs(mgr._feeds["ETHUSDT"], feed2)
+        await mgr.unsubscribe("ETHUSDT", q2)
+        await asyncio.sleep(0)  # let cancellations land
 
 
 class TestWhaleFlagging(unittest.TestCase):
