@@ -2,6 +2,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent
 import { api, usePoll, type BookLevel, type OrderBookData, type TapeTrade } from "../api";
 import { useOrderBookStream } from "../useOrderBookStream";
 import { fmtClock, fmtCompact, fmtNum, fmtPrice } from "../format";
+import {
+  BOT_TIMEFRAMES, DEFAULT_BOT_ACCOUNT, botTimeframeProfile, effectiveBalanceUsd, emptyBotTracker, evaluateBot, qtyAtPrice, sanitizeBotAccount, sanitizeBotConfig, sizeBotPosition, tickSize,
+  type BotAccountSettings, type BotEvaluation, type BotSymbolConfig, type BotTimeframe, type BotTrackerState, type ConfirmState, type MidPoint, RESET_CONFIRM,
+} from "../scalpBot";
 import CandleChart from "../components/CandleChart";
 
 /**
@@ -11,26 +15,72 @@ import CandleChart from "../components/CandleChart";
  * over the ladder column, tape-cluster bubbles on the left, a dense
  * size-tinted DOM (qty | price) on the right whose rows are click-to-
  * place paper limits, cScalp-style lot preset list, position cells,
- * and BUY/SELL paper controls. A candle-chart row sits below.
+ * and BUY/SELL paper controls. Each window also carries an optional
+ * paper scalp bot (level-bounce limits / breakout market entries /
+ * legacy imbalance+tape, risk-sized from a global account setting —
+ * see scalpBot.ts). A candle-chart row sits below.
  * Paper only — fills at top-of-book / touched limit prices, logged in
  * localStorage. No exchange orders, no API keys.
  */
 
 type PaperSide = "long" | "short";
+type PaperSource = "manual" | "bot";
 
 interface PaperPosition {
   symbol: string; side: PaperSide; entry: number; qty: number;
   notionalUsd: number; slPct: number; tpPct: number; openedAt: number;
+  /** Origin of the trade; absent on positions saved before bot support. */
+  source?: PaperSource;
+  /** Bot strategy id when source === "bot" (e.g. "imbalance_tape"). */
+  strategy?: string;
+  /** Bot max-hold deadline (epoch ms); timeout exit when passed. */
+  expiresAt?: number;
+  /** Risk snapshot at entry (bot positions): what an SL hit loses, fees included. */
+  riskAmountUsd?: number;
+  accountBalanceAtEntry?: number;
+  riskPctAtEntry?: number;
+  /** Exit (taker) fee assumption; entryFeeBpsPerSide is the entry side (maker for bounce limits). */
+  feeBpsPerSide?: number;
+  entryFeeBpsPerSide?: number;
+  /** Explicit bracket/level snapshot for level-mode bot trades. */
+  stopPrice?: number;
+  targetPrice?: number;
+  wallPrice?: number;
+  levelPrice?: number;
 }
 interface PendingOrder {
   symbol: string; side: PaperSide; price: number;
   notionalUsd: number; slPct: number; tpPct: number; placedAt: number;
+  /** Bot resting limit (level bounce): carried into the position on fill. */
+  source?: PaperSource;
+  strategy?: string;
+  wallPrice?: number;
+  wallSide?: "bid" | "ask";
+  wallQtyPeak?: number;
+  stopPrice?: number;
+  targetPrice?: number;
+  levelPrice?: number;
+  validUntilMs?: number;
+  maxHoldMs?: number;
+  riskAmountUsd?: number;
+  accountBalanceAtEntry?: number;
+  riskPctAtEntry?: number;
+  feeBpsPerSide?: number;
+  entryFeeBpsPerSide?: number;
 }
 interface PaperTrade {
   id: string; symbol: string; side: PaperSide; entry: number; exit: number;
   qty: number; notionalUsd: number; pnlUsd: number; pnlPct: number;
-  reason: "manual" | "SL" | "TP" | "reverse"; closedAt: number;
+  reason: "manual" | "SL" | "TP" | "timeout" | "reverse"; closedAt: number;
+  /** Bot trades carry their origin + fee netting; absent on pre-bot log rows. */
+  source?: PaperSource;
+  strategy?: string;
+  feeUsd?: number;
+  /** pnlUsd − feeUsd for bot trades; equals pnlUsd for manual trades. */
+  pnlNetUsd?: number;
+  riskAmountUsd?: number;
 }
+const tradeNetUsd = (t: PaperTrade): number => t.pnlNetUsd ?? t.pnlUsd;
 interface PaperState {
   positions: Record<string, PaperPosition>;
   pending: Record<string, PendingOrder>;
@@ -41,6 +91,8 @@ const PAPER_KEY = "tt-paper-terminal-v2";
 const ORDER_KEY = "tt-term-order-v1";
 const SIZES_KEY = "tt-term-sizes-v1";
 const PANELS_KEY = "tt-term-panels-v1";
+const BOT_ACCOUNT_KEY = "tt-scalp-bot-account-v1";
+const BOT_CONFIG_KEY = "tt-scalp-bot-v1";
 
 interface WinSize { w?: number; h?: number; }
 
@@ -147,6 +199,39 @@ const parsePos = (v: string, fallback: number) => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
+
+/** Parse a settings input; empty/invalid falls back, 0 is allowed where meaningful. */
+const parseSetting = (v: string, fallback: number) => {
+  const n = Number(v);
+  return v.trim() !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+
+const BOT_STRATEGY = "imbalance_tape";
+/** Stable fallback config for symbols the user hasn't configured yet. */
+const FALLBACK_BOT_CONFIG: BotSymbolConfig = sanitizeBotConfig({});
+
+function loadBotAccount(): BotAccountSettings {
+  try {
+    const raw = localStorage.getItem(BOT_ACCOUNT_KEY);
+    if (raw) return sanitizeBotAccount(JSON.parse(raw));
+  } catch { /* fresh start */ }
+  return { ...DEFAULT_BOT_ACCOUNT };
+}
+
+function loadBotConfigs(): Record<string, BotSymbolConfig> {
+  try {
+    const raw = localStorage.getItem(BOT_CONFIG_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Record<string, unknown>;
+      if (p && typeof p === "object") {
+        const out: Record<string, BotSymbolConfig> = {};
+        for (const [sym, cfg] of Object.entries(p)) out[sym] = sanitizeBotConfig(cfg);
+        return out;
+      }
+    }
+  } catch { /* fresh start */ }
+  return {};
+}
 
 /* ---------------- tiny inline icons (12px, square buttons) ---------------- */
 const IconBtn = ({ title, onClick, active, children }: {
@@ -591,8 +676,36 @@ function PanelFrame({ panelId: id, floating, pos, basis, grow = true, dropPos, d
   );
 }
 
+/* Numeric settings field with local text state, so clearing the input to
+   retype a value doesn't snap back to the prop mid-edit. Commits on change
+   when parseable; syncs when the value changes from elsewhere (e.g. the
+   same global account setting edited in another window). */
+function BotNumField({ label, value, onChange, step, title }: {
+  label: string; value: number; onChange: (n: number) => void; step?: number; title?: string;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => { setText(String(value)); }, [value]);
+  const commit = () => {
+    const n = Number(text);
+    if (text.trim() !== "" && Number.isFinite(n)) onChange(n);
+    else setText(String(value));
+  };
+  return (
+    <label title={title}>
+      <span>{label}</span>
+      <input className="input mono term-botinput" inputMode="decimal" value={text}
+        step={step}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+        onBlur={commit} />
+    </label>
+  );
+}
+
 /* ---------------- one cScalp instrument window ---------------- */
 function InstrumentWindow({ panelId: pid, symbol, color, position, pending, initialSize, floating, expanded,
+  botConfig, botAccount, botEffectiveBalanceUsd, botRealisedTodayUsd, botOpenRiskUsd,
+  onBotConfigChange, onBotAccountChange,
   onRemove, onOpen, onClose, onPlacePending, onCancelPending, onFillPending, onResize,
   onDragStart, onDragEnd, onToggleFloat, onHeaderPointerDown, onLiveBasis, onExpandedChange }: {
   panelId: string;
@@ -603,6 +716,15 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
   initialSize?: WinSize;
   floating?: boolean;
   expanded?: boolean;
+  /** Per-symbol scalp-bot strategy settings. */
+  botConfig: BotSymbolConfig;
+  /** Global bot account/risk settings (shared across windows). */
+  botAccount: BotAccountSettings;
+  botEffectiveBalanceUsd: number;
+  botRealisedTodayUsd: number;
+  botOpenRiskUsd: number;
+  onBotConfigChange: (patch: Partial<BotSymbolConfig>) => void;
+  onBotAccountChange: (patch: Partial<BotAccountSettings>) => void;
   onRemove: (symbol: string) => void;
   onOpen: (p: PaperPosition) => void;
   onClose: (symbol: string, exit: number, reason: PaperTrade["reason"]) => void;
@@ -629,6 +751,18 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
   const [levelsShown, setLevelsShown] = useState(18);
   const [winSize, setWinSize] = useState<WinSize | undefined>(initialSize);
   const winRef = useRef<HTMLElement | null>(null);
+
+  /* Scalp bot runtime (per window): confirmation progress, cooldown after a
+     bot exit, and a short mid-price history for the anti-chase momentum.
+     Settings themselves live in the parent (account global, config here via
+     props) so they persist across window remounts. */
+  const [showBotSettings, setShowBotSettings] = useState(false);
+  const [botEval, setBotEval] = useState<BotEvaluation | null>(null);
+  const botConfirmRef = useRef<ConfirmState>({ ...RESET_CONFIRM });
+  const botTrackerRef = useRef<BotTrackerState>(emptyBotTracker());
+  const botCooldownUntilRef = useRef(0);
+  const botMidHistoryRef = useRef<MidPoint[]>([]);
+  const prevPositionRef = useRef<PaperPosition | undefined>(undefined);
 
   // Follow externally-set sizes (dock/float transfers, layout reset); the
   // local drag mirror commits through onResize and lands back here unchanged.
@@ -691,6 +825,7 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
     onOpen({
       symbol, side, entry, qty: notional / entry, notionalUsd: notional,
       slPct: parsePos(slPct, 0.5), tpPct: parsePos(tpPct, 1), openedAt: Date.now(),
+      source: "manual", feeBpsPerSide: 0, entryFeeBpsPerSide: 0,
     });
   };
 
@@ -714,8 +849,26 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
   };
 
   // Paper limit fill: touched by the latest print (or top of book).
+  // Bot bounce limits are spoof-guarded first: an expired limit or a
+  // pulled/eaten wall cancels instead of filling on the touch tick.
   useEffect(() => {
     if (!pending || position || !book) return;
+    if (pending.source === "bot") {
+      if (pending.validUntilMs != null && Date.now() > pending.validUntilMs) {
+        onCancelPending(symbol);
+        return;
+      }
+      if (pending.wallPrice != null) {
+        const wallSide = pending.wallSide ?? (pending.side === "long" ? "bid" : "ask");
+        const tick = tickSize(book);
+        const wallQty = qtyAtPrice(book, wallSide, pending.wallPrice, tick);
+        const eaten = wallQty == null || (pending.wallQtyPeak != null && wallQty < 0.35 * pending.wallQtyPeak);
+        if (eaten) {
+          onCancelPending(symbol);
+          return;
+        }
+      }
+    }
     const ref = lastTrade?.price ?? (pending.side === "long" ? book.best_bid : book.best_ask);
     if (ref == null) return;
     if ((pending.side === "long" && ref <= pending.price) || (pending.side === "short" && ref >= pending.price)) {
@@ -724,19 +877,137 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [book?.timestamp, lastTrade?.id, pending, position]);
 
-  // SL/TP auto-close on live mid crossing.
+  // SL/TP auto-close on live mid crossing; bot positions also time out.
   useEffect(() => {
     if (!position || !mid || mid <= 0) return;
     const { side, entry, slPct: sl, tpPct: tp } = position;
     const movePct = (side === "long" ? 1 : -1) * ((mid / entry - 1) * 100);
+    const timedOut = position.source === "bot" && position.expiresAt != null && Date.now() >= position.expiresAt;
     const reason: PaperTrade["reason"] | null =
-      sl > 0 && movePct <= -sl ? "SL" : tp > 0 && movePct >= tp ? "TP" : null;
+      sl > 0 && movePct <= -sl ? "SL" : tp > 0 && movePct >= tp ? "TP" : timedOut ? "timeout" : null;
     if (reason) {
       const exit = closeFill(side);
       if (exit) onClose(symbol, exit, reason);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [book?.timestamp, position]);
+
+  // Bot cooldown starts when a bot position closes (any reason).
+  useEffect(() => {
+    const prev = prevPositionRef.current;
+    if (prev && prev.source === "bot" && !position) {
+      botCooldownUntilRef.current = Date.now() + botConfig.cooldownSec * 1000;
+      botConfirmRef.current = { ...RESET_CONFIRM };
+    }
+    prevPositionRef.current = position;
+  }, [position, botConfig.cooldownSec]);
+
+  // Scalp bot: evaluate on every book/tape tick. Market intents enter at the
+  // touch; level-bounce intents rest a paper limit in front of the wall
+  // (spoof-guarded in the fill effect above and by evaluateBot's pending
+  // guard). Paper only (onOpen/onPlacePending = paper engine).
+  useEffect(() => {
+    const now = Date.now();
+    if (book && mid && mid > 0) {
+      const hist = botMidHistoryRef.current;
+      if (!hist.length || hist[hist.length - 1].ts_ms !== book.timestamp) {
+        hist.push({ ts_ms: now, mid });
+        const horizonMs = botTimeframeProfile(botConfig).historyHorizonMs;
+        while (hist.length && hist[0].ts_ms < now - horizonMs) hist.shift();
+      }
+    }
+    const ev = evaluateBot({
+      book, trades: streamFresh ? stream.trades : [], config: botConfig, account: botAccount,
+      effectiveBalanceUsd: botEffectiveBalanceUsd, botRealisedTodayUsd, openBotRiskUsd: botOpenRiskUsd,
+      hasPosition: !!position, hasPending: !!pending,
+      pendingIsBot: pending?.source === "bot",
+      pendingSide: pending?.side ?? null,
+      pendingWallSide: pending?.wallSide ?? null,
+      pendingWallPrice: pending?.wallPrice ?? null,
+      pendingWallQtyPeak: pending?.wallQtyPeak ?? null,
+      pendingValidUntilMs: pending?.validUntilMs ?? null,
+      streamFresh, nowMs: now,
+      midHistory: botMidHistoryRef.current, confirm: botConfirmRef.current,
+      cooldownUntilMs: botCooldownUntilRef.current, tracker: botTrackerRef.current,
+    });
+    botTrackerRef.current = ev.tracker;
+    botConfirmRef.current = ev.confirm;
+    setBotEval((prev) => (prev && prev.state === ev.state && prev.action === ev.action &&
+      prev.reasons[0] === ev.reasons[0] && prev.features?.mid === ev.features?.mid &&
+      prev.candidate?.levelPrice === ev.candidate?.levelPrice ? prev : ev));
+
+    if (ev.action === "cancel_pending") {
+      if (pending?.source === "bot") onCancelPending(symbol);
+      return;
+    }
+    const intent = ev.intent;
+    if (!intent || !book || position) return;
+    const isLimit = intent.kind === "limit";
+    if (isLimit && pending) return;
+    if (!isLimit && pending) return;
+    const entry = isLimit ? intent.limitPrice : (intent.side === "long" ? book.best_ask : book.best_bid);
+    if (entry == null || entry <= 0) return;
+    const slPctDerived = (Math.abs(entry - intent.stopPrice) / entry) * 100;
+    const tpPctDerived = (Math.abs(intent.targetPrice - entry) / entry) * 100;
+    if (!(slPctDerived > 0) || !(tpPctDerived > 0)) return;
+    const entryFee = isLimit ? botConfig.entryMakerFeeBps : botConfig.feeBpsPerSide;
+    const sizing = sizeBotPosition({
+      entry, account: botAccount, effectiveBalanceUsd: botEffectiveBalanceUsd,
+      slPct: slPctDerived, tpPct: tpPctDerived, feeBpsPerSide: botConfig.feeBpsPerSide,
+      entryFeeBpsPerSide: entryFee,
+    });
+    if (!sizing || sizing.qty <= 0) return;
+    const riskSnap = {
+      riskAmountUsd: sizing.slLossUsd, accountBalanceAtEntry: botEffectiveBalanceUsd,
+      riskPctAtEntry: botAccount.sizingMode === "risk" ? botAccount.riskPct : sizing.effectiveRiskPct,
+      feeBpsPerSide: botConfig.feeBpsPerSide, entryFeeBpsPerSide: entryFee,
+      stopPrice: intent.stopPrice, targetPrice: intent.targetPrice,
+      wallPrice: intent.wallPrice ?? undefined, levelPrice: intent.levelPrice,
+    };
+    if (isLimit) {
+      onPlacePending({
+        symbol, side: intent.side, price: entry, notionalUsd: sizing.notionalUsd,
+        slPct: slPctDerived, tpPct: tpPctDerived, placedAt: now,
+        source: "bot", strategy: intent.strategyId,
+        wallSide: intent.side === "long" ? "bid" : "ask",
+        wallQtyPeak: intent.wallQtyPeak ?? undefined,
+        validUntilMs: now + botConfig.limitTtlSec * 1000,
+        maxHoldMs: botConfig.maxHoldSec * 1000,
+        ...riskSnap,
+      });
+    } else {
+      onOpen({
+        symbol, side: intent.side, entry, qty: sizing.qty, notionalUsd: sizing.notionalUsd,
+        slPct: slPctDerived, tpPct: tpPctDerived, openedAt: now,
+        source: "bot", strategy: intent.strategyId,
+        expiresAt: now + botConfig.maxHoldSec * 1000,
+        ...riskSnap,
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book?.timestamp, lastTrade?.id, botConfig, botAccount, botEffectiveBalanceUsd, botRealisedTodayUsd, botOpenRiskUsd, position, pending, streamFresh]);
+
+  // Live sizing preview: the tracked candidate's bracket when there is one,
+  // otherwise the configured SL/TP at mid (indicative).
+  const botProfile = botTimeframeProfile(botConfig);
+  const botCandidate = botEval?.candidate ?? null;
+  const botPreview = (() => {
+    if (!mid) return null;
+    if (botCandidate) {
+      const entry = botCandidate.entryPrice;
+      const entryFee = botCandidate.kind === "limit" ? botConfig.entryMakerFeeBps : botConfig.feeBpsPerSide;
+      return sizeBotPosition({
+        entry, account: botAccount, effectiveBalanceUsd: botEffectiveBalanceUsd,
+        slPct: (Math.abs(entry - botCandidate.stopPrice) / entry) * 100,
+        tpPct: (Math.abs(botCandidate.targetPrice - entry) / entry) * 100,
+        feeBpsPerSide: botConfig.feeBpsPerSide, entryFeeBpsPerSide: entryFee,
+      });
+    }
+    return sizeBotPosition({
+      entry: mid, account: botAccount, effectiveBalanceUsd: botEffectiveBalanceUsd,
+      slPct: botConfig.slPct, tpPct: botConfig.tpPct, feeBpsPerSide: botConfig.feeBpsPerSide,
+    });
+  })();
 
   const pnlUsd = position && mid ? (position.side === "long" ? mid - position.entry : position.entry - mid) * position.qty : null;
 
@@ -961,11 +1232,250 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
         </div>
       </div>
 
+      {/* scalp bot panel: per-window level-bounce/breakout bot, paper only. The
+          account/risk settings are global (one paper account); strategy
+          params are per symbol. Changes apply to the next entry — open
+          positions keep the sizing snapshot taken at entry. */}
+      <div className={`term-botpanel${botConfig.enabled ? " on" : ""}`}>
+        <div className="term-bothead">
+          <button type="button" className={`term-bottoggle${botConfig.enabled ? " on" : ""}`}
+            onClick={() => onBotConfigChange({ enabled: !botConfig.enabled })}
+            title={botConfig.enabled ? "Disable bot (open position still exits via SL/TP/timeout)" : `Enable scalp bot for ${symbol}`}>
+            {botConfig.enabled ? "BOT ON" : "BOT OFF"}
+          </button>
+          <span className={`term-botstate mono st-${botEval?.state ?? "disabled"}`}>
+            {!botConfig.enabled ? "OFF"
+              : botEval?.state === "setup" ? `SETUP ${botEval.side?.toUpperCase()} ${botEval.confirmElapsedMs}/${botConfig.confirmMs}ms`
+              : botEval?.state === "cooldown" ? `COOLDOWN ${botEval.cooldownRemainingSec.toFixed(0)}s`
+              : (botEval?.state ?? "waiting").replace(/_/g, " ").toUpperCase()}
+          </span>
+          <span className="term-botreason mono">{botEval?.reasons[0] ?? (botConfig.enabled ? "waiting for book…" : "bot off")}</span>
+          <button type="button" className="term-botbtn" onClick={() => setShowBotSettings((v) => !v)}
+            title="Bot account, risk and strategy settings">
+            {showBotSettings ? "Hide settings" : "Settings"}
+          </button>
+        </div>
+        {botConfig.strategyMode === "imbalance_tape" ? (
+          <div className="term-botgauges mono">
+            <span title="Bid share of top-N depth">imb{botConfig.topLevels} {botEval?.features?.imbalancePct != null ? `${botEval.features.imbalancePct.toFixed(0)}%` : "—"}</span>
+            <span title="Aggressive tape delta, last 10s">Δ10s {botEval?.features ? `${botEval.features.tapeDeltaPct10s >= 0 ? "+" : ""}${botEval.features.tapeDeltaPct10s.toFixed(0)}%` : "—"}</span>
+            <span title="Tape notional, last 10s">tape ${botEval?.features ? fmtCompact(botEval.features.tapeTotalUsd10s) : "—"}</span>
+            <span title="Spread (bps)">spr {botEval?.features ? `${botEval.features.spreadBps.toFixed(1)}bp` : "—"}</span>
+            <span title="Microprice bias vs mid (bps)">µ {botEval?.features?.micropriceBiasBps != null ? `${botEval.features.micropriceBiasBps >= 0 ? "+" : ""}${botEval.features.micropriceBiasBps.toFixed(1)}` : "—"}</span>
+            <span title={`Mid momentum, last ${botProfile.momentumWindowSec}s (bps, timeframe-scaled)`}>mom {botEval?.features ? `${botEval.features.momentumBps10s >= 0 ? "+" : ""}${botEval.features.momentumBps10s.toFixed(1)}bp` : "—"}</span>
+          </div>
+        ) : (
+          <div className="term-botgauges mono">
+            <span title="Tracked level / wall price">lvl {botCandidate ? fmtPx(botCandidate.levelPrice) : "—"}</span>
+            <span title="Wall notional vs median neighbour (×)">wall {botCandidate?.wallRatio != null ? `${botCandidate.wallRatio.toFixed(1)}×` : "—"}</span>
+            <span title="Wall age (s)">age {botCandidate?.wallAgeMs != null ? `${(botCandidate.wallAgeMs / 1000).toFixed(0)}s` : "—"}</span>
+            <span title="Aggressive notional absorbed at the wall">abs ${botCandidate?.absorbUsd != null ? fmtCompact(botCandidate.absorbUsd) : "—"}</span>
+            <span title="Level touches">tch {botCandidate?.touches ?? "—"}</span>
+            <span title="Level qty cleared (%) / depth beyond level">clr {botCandidate?.clearPct != null ? `${botCandidate.clearPct.toFixed(0)}%` : "—"}{botCandidate?.beyondUsd != null ? ` · $${fmtCompact(botCandidate.beyondUsd)}` : ""}</span>
+            <span title="Net reward/risk after fees">RR {botCandidate ? botCandidate.netRR.toFixed(2) : "—"}</span>
+            <span title="Spread (bps)">spr {botEval?.features ? `${botEval.features.spreadBps.toFixed(1)}bp` : "—"}</span>
+          </div>
+        )}
+        {botConfig.strategyMode !== "imbalance_tape" && botCandidate && (
+          <div className="term-botchecklist mono">
+            <span className={botCandidate.levelOk ? "ok" : "bad"}>level {botCandidate.levelOk ? "✓" : "✗"}</span>
+            <span className={botCandidate.tapeOk ? "ok" : "bad"}>tape {botCandidate.tapeOk ? "✓" : "✗"}</span>
+            <span>stop {fmtPx(botCandidate.stopPrice)}</span>
+            <span className={botCandidate.rrOk ? "ok" : "bad"}>RR {botCandidate.netRR.toFixed(2)} {botCandidate.rrOk ? "✓" : "✗"}</span>
+            <span>{botCandidate.kind === "limit" ? `limit ${fmtPx(botCandidate.entryPrice)}` : "market"}</span>
+          </div>
+        )}
+        {showBotSettings && (
+          <div className="term-botsettings">
+            <div className="term-botgroup">
+              <div className="term-botgroup-title">Account · global (all windows)</div>
+              <BotNumField label="Balance $" value={botAccount.accountBalanceUsd}
+                onChange={(n) => onBotAccountChange({ accountBalanceUsd: n })} step={500}
+                title="Paper account balance the bot sizes from" />
+              <label title="Risk budget per trade, % of effective balance">
+                <span>Risk / trade %</span>
+                <input type="range" className="term-botriskrange" min={0.1} max={3} step={0.1} value={botAccount.riskPct}
+                  onChange={(e) => onBotAccountChange({ riskPct: Number(e.target.value) })} />
+              </label>
+              <BotNumField label="Risk %" value={botAccount.riskPct}
+                onChange={(n) => onBotAccountChange({ riskPct: n })} step={0.1} />
+              <label title="risk = size from Risk % and SL distance · fixed = fixed notional below">
+                <span>Sizing</span>
+                <select className="input mono term-botselect" value={botAccount.sizingMode}
+                  onChange={(e) => onBotAccountChange({ sizingMode: e.target.value === "fixed" ? "fixed" : "risk" })}>
+                  <option value="risk">Risk %</option>
+                  <option value="fixed">Fixed $</option>
+                </select>
+              </label>
+              {botAccount.sizingMode === "fixed" && (
+                <BotNumField label="Fixed notional $" value={botAccount.fixedNotionalUsd}
+                  onChange={(n) => onBotAccountChange({ fixedNotionalUsd: n })} step={100} />
+              )}
+              <BotNumField label="Max leverage × (0=off)" value={botAccount.maxLeverage}
+                onChange={(n) => onBotAccountChange({ maxLeverage: n })} step={1}
+                title="Caps notional at balance × leverage; a tiny SL% would otherwise imply huge size" />
+              <BotNumField label="Daily loss % (0=off)" value={botAccount.dailyLossLimitPct}
+                onChange={(n) => onBotAccountChange({ dailyLossLimitPct: n })} step={0.5} />
+              <BotNumField label="Max open risk % (0=off)" value={botAccount.maxOpenRiskPct}
+                onChange={(n) => onBotAccountChange({ maxOpenRiskPct: n })} step={0.5}
+                title="Refuses new entries while total open bot risk (all windows) is at/above this % of effective balance" />
+              <label className="term-botcheck" title="Size from balance + realised bot PnL instead of the static balance">
+                <input type="checkbox" checked={botAccount.useLiveEquity}
+                  onChange={(e) => onBotAccountChange({ useLiveEquity: e.target.checked })} />
+                <span>Use live equity (balance + bot PnL)</span>
+              </label>
+            </div>
+            <div className="term-botgroup">
+              <div className="term-botgroup-title">Strategy · {symbol}</div>
+              <label title="Bot timeframe scales strategy time windows (absorption, burst, lookback, wall age, confirm/hold, velocity). Tick = ×1. Max hold / cooldown / limit TTL are not scaled.">
+                <span>Timeframe</span>
+                <select className="input mono term-botselect" value={botConfig.timeframe}
+                  onChange={(e) => onBotConfigChange({ timeframe: e.target.value as BotTimeframe })}>
+                  {BOT_TIMEFRAMES.map((tf) => <option key={tf.id} value={tf.id}>{tf.label}</option>)}
+                </select>
+              </label>
+              <label title="Level bounce = limit at a big wall with absorption · Breakout = market through a tested level · Both = A+B">
+                <span>Mode</span>
+                <select className="input mono term-botselect" value={botConfig.strategyMode}
+                  onChange={(e) => onBotConfigChange({ strategyMode: e.target.value as BotSymbolConfig["strategyMode"] })}>
+                  <option value="levels_both">Bounce + Breakout</option>
+                  <option value="level_bounce">Level bounce (limit)</option>
+                  <option value="breakout">Breakout (market)</option>
+                  <option value="imbalance_tape">Imbalance + tape (legacy)</option>
+                </select>
+              </label>
+              {botConfig.strategyMode === "imbalance_tape" && (
+                <>
+                  <BotNumField label="Imbalance ≥ %" value={botConfig.imbalancePct}
+                    onChange={(n) => onBotConfigChange({ imbalancePct: n })} step={1} />
+                  <label title="Depth levels used for the imbalance calculation">
+                    <span>Top levels</span>
+                    <select className="input mono term-botselect" value={botConfig.topLevels}
+                      onChange={(e) => onBotConfigChange({ topLevels: Number(e.target.value) })}>
+                      <option value={5}>5</option><option value={10}>10</option><option value={20}>20</option>
+                    </select>
+                  </label>
+                  <BotNumField label="Tape Δ ≥ %" value={botConfig.tapeDeltaPct}
+                    onChange={(n) => onBotConfigChange({ tapeDeltaPct: n })} step={5} />
+                  <BotNumField label="Min tape 10s $" value={botConfig.minTapeUsd}
+                    onChange={(n) => onBotConfigChange({ minTapeUsd: n })} step={5000} />
+                  <BotNumField label="Confirm ms" value={botConfig.confirmMs}
+                    onChange={(n) => onBotConfigChange({ confirmMs: n })} step={100} />
+                  <BotNumField label="Anti-chase bps/10s" value={botConfig.antiChaseBps}
+                    onChange={(n) => onBotConfigChange({ antiChaseBps: n })} step={1} />
+                  <BotNumField label="SL %" value={botConfig.slPct}
+                    onChange={(n) => onBotConfigChange({ slPct: n })} step={0.02} />
+                  <BotNumField label="TP %" value={botConfig.tpPct}
+                    onChange={(n) => onBotConfigChange({ tpPct: n })} step={0.02} />
+                </>
+              )}
+              {botConfig.strategyMode !== "imbalance_tape" && (
+                <>
+                  <BotNumField label="Wall ≥ × median" value={botConfig.wallMultiple}
+                    onChange={(n) => onBotConfigChange({ wallMultiple: n })} step={0.5}
+                    title="Resting order must be this many times the median neighbouring level" />
+                  <BotNumField label="Min wall $" value={botConfig.minWallUsd}
+                    onChange={(n) => onBotConfigChange({ minWallUsd: n })} step={50000} />
+                  {(botConfig.strategyMode === "level_bounce" || botConfig.strategyMode === "levels_both") && (
+                    <>
+                      <BotNumField label="Wall age ≥ ms" value={botConfig.wallMinAgeMs}
+                        onChange={(n) => onBotConfigChange({ wallMinAgeMs: n })} step={500} />
+                      <BotNumField label="Min absorption $" value={botConfig.minAbsorbUsd}
+                        onChange={(n) => onBotConfigChange({ minAbsorbUsd: n })} step={5000}
+                        title="Aggressive tape that must print at the wall price (absorption window below)" />
+                      <BotNumField label="Absorption window s" value={botConfig.absorbWindowSec}
+                        onChange={(n) => onBotConfigChange({ absorbWindowSec: n })} step={1} />
+                      <BotNumField label="Max approach bps/s (0=off)" value={botConfig.maxApproachBpsPerSec}
+                        onChange={(n) => onBotConfigChange({ maxApproachBpsPerSec: n })} step={1}
+                        title="Vetoes a bounce when price races into the wall with the tape accelerating" />
+                      <BotNumField label="Limit front ticks" value={botConfig.limitFrontTicks}
+                        onChange={(n) => onBotConfigChange({ limitFrontTicks: n })} step={1} />
+                      <BotNumField label="Limit TTL s" value={botConfig.limitTtlSec}
+                        onChange={(n) => onBotConfigChange({ limitTtlSec: n })} step={5} />
+                      <BotNumField label="Entry maker fee bps" value={botConfig.entryMakerFeeBps}
+                        onChange={(n) => onBotConfigChange({ entryMakerFeeBps: n })} step={1} />
+                    </>
+                  )}
+                  {(botConfig.strategyMode === "breakout" || botConfig.strategyMode === "levels_both") && (
+                    <>
+                      <BotNumField label="Min touches" value={botConfig.minLevelTouches}
+                        onChange={(n) => onBotConfigChange({ minLevelTouches: n })} step={1} />
+                      <BotNumField label="Level lookback s" value={botConfig.levelLookbackSec}
+                        onChange={(n) => onBotConfigChange({ levelLookbackSec: n })} step={30} />
+                      <BotNumField label="Burst window s" value={botConfig.burstWindowSec}
+                        onChange={(n) => onBotConfigChange({ burstWindowSec: n })} step={1} />
+                      <BotNumField label="Burst Δ ≥ %" value={botConfig.burstDeltaPct}
+                        onChange={(n) => onBotConfigChange({ burstDeltaPct: n })} step={5} />
+                      <BotNumField label="Min burst $" value={botConfig.minBurstUsd}
+                        onChange={(n) => onBotConfigChange({ minBurstUsd: n })} step={5000} />
+                      <BotNumField label="Burst accel × (0=off)" value={botConfig.burstAccelRatio}
+                        onChange={(n) => onBotConfigChange({ burstAccelRatio: n })} step={0.5} />
+                      <BotNumField label="Wall clear ≥ %" value={botConfig.wallClearPct}
+                        onChange={(n) => onBotConfigChange({ wallClearPct: n })} step={5} />
+                      <BotNumField label="Max beyond $" value={botConfig.maxBeyondUsd}
+                        onChange={(n) => onBotConfigChange({ maxBeyondUsd: n })} step={50000} />
+                      <BotNumField label="Beyond depth bps" value={botConfig.beyondBps}
+                        onChange={(n) => onBotConfigChange({ beyondBps: n })} step={5} />
+                      <BotNumField label="Break hold ms" value={botConfig.breakHoldMs}
+                        onChange={(n) => onBotConfigChange({ breakHoldMs: n })} step={100} />
+                      <BotNumField label="Min break vel bps/s" value={botConfig.minBreakVelocityBpsPerSec}
+                        onChange={(n) => onBotConfigChange({ minBreakVelocityBpsPerSec: n })} step={0.5} />
+                    </>
+                  )}
+                  <BotNumField label="Level proximity bps" value={botConfig.levelProximityBps}
+                    onChange={(n) => onBotConfigChange({ levelProximityBps: n })} step={5} />
+                  <BotNumField label="Stop buffer ticks" value={botConfig.stopBufferTicks}
+                    onChange={(n) => onBotConfigChange({ stopBufferTicks: n })} step={1}
+                    title="Beyond the wall (bounce) / back inside the level (breakout); floored by spread + fees" />
+                  <BotNumField label="Min net RR" value={botConfig.minRewardRisk}
+                    onChange={(n) => onBotConfigChange({ minRewardRisk: n })} step={0.25} />
+                  <BotNumField label="TP R multiple" value={botConfig.tpR}
+                    onChange={(n) => onBotConfigChange({ tpR: n })} step={0.25} />
+                </>
+              )}
+              <BotNumField label="Max spread %" value={botConfig.maxSpreadPct}
+                onChange={(n) => onBotConfigChange({ maxSpreadPct: n })} step={0.01} />
+              <BotNumField label="Max hold s" value={botConfig.maxHoldSec}
+                onChange={(n) => onBotConfigChange({ maxHoldSec: n })} step={5} />
+              <BotNumField label="Cooldown s" value={botConfig.cooldownSec}
+                onChange={(n) => onBotConfigChange({ cooldownSec: n })} step={5} />
+              <BotNumField label="Exit fee bps/side" value={botConfig.feeBpsPerSide}
+                onChange={(n) => onBotConfigChange({ feeBpsPerSide: n })} step={1} />
+            </div>
+            <div className="term-botgroup term-botpreview">
+              <div className="term-botgroup-title">{botCandidate ? `Sizing preview · ${botCandidate.strategyId}` : "Sizing preview @ mid"}</div>
+              {botProfile.scale !== 1 && (
+                <div className="mono muted">TF {botConfig.timeframe} ×{botProfile.scale}: absorb {botProfile.absorbWindowSec}s · burst {botProfile.burstWindowSec}s · lookback {botProfile.levelLookbackSec}s · wall age {botProfile.wallMinAgeMs}ms · hold {botProfile.breakHoldMs}ms</div>
+              )}
+              {botPreview ? (
+                <>
+                  {botCandidate && (
+                    <>
+                      <div className="mono">level {fmtPx(botCandidate.levelPrice)} · entry {fmtPx(botCandidate.entryPrice)} ({botCandidate.kind})</div>
+                      <div className="mono">stop {fmtPx(botCandidate.stopPrice)} · target {fmtPx(botCandidate.targetPrice)} · RR {botCandidate.netRR.toFixed(2)}</div>
+                    </>
+                  )}
+                  <div className="mono">eff. balance ${fmtCompact(botEffectiveBalanceUsd)}{botAccount.useLiveEquity ? " (live equity)" : ""}</div>
+                  <div className="mono">risk ${botPreview.slLossUsd.toFixed(2)} ({botPreview.effectiveRiskPct.toFixed(2)}%) · qty {fmtNum(botPreview.qty, 4)}</div>
+                  <div className="mono">notional ${fmtCompact(botPreview.notionalUsd)} · fees ~${botPreview.estFeeRoundTripUsd.toFixed(2)}</div>
+                  <div className="mono">TP net +${botPreview.tpNetUsd.toFixed(2)} · SL net −${botPreview.slLossUsd.toFixed(2)}</div>
+                  {botPreview.capped && <div className="term-botwarn">⚠ {botPreview.cappedReason} — effective risk is lower than Risk %</div>}
+                </>
+              ) : (
+                <div className="mono">set a balance &gt; 0 and a stop distance &gt; 0 to size trades</div>
+              )}
+              <div className="mono muted">bot today ${botRealisedTodayUsd.toFixed(2)} · open bot risk ${botOpenRiskUsd.toFixed(2)}</div>
+              <div className="caption">Settings apply to the next entry; open positions keep their entry snapshot. Paper only — no exchange orders.</div>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* position cells (cScalp bottom strip) */}
       <div className="term-cells">
         <span className={`term-cell${position ? (position.side === "long" ? " teal" : " rose") : pending ? " amber" : ""}`}>
-          {position ? `${position.side === "long" ? "LONG" : "SHORT"} @ ${fmtPx(position.entry)}`
-            : pending ? `${pending.side === "long" ? "LMT LONG" : "LMT SHORT"} @ ${fmtPx(pending.price)}`
+          {position ? `${position.source === "bot" ? `BOT·${position.strategy === "level_bounce" ? "BNC " : position.strategy === "breakout" ? "BRK " : ""}` : ""}${position.side === "long" ? "LONG" : "SHORT"} @ ${fmtPx(position.entry)}`
+            : pending ? `${pending.source === "bot" ? "BOT " : ""}${pending.side === "long" ? "LMT LONG" : "LMT SHORT"} @ ${fmtPx(pending.price)}`
             : "FLAT"}
         </span>
         <span className={`term-cell${!position && !pending && tapeStats.buyVol > 0 ? " teal" : ""}`}>
@@ -1003,7 +1513,7 @@ function InstrumentWindow({ panelId: pid, symbol, color, position, pending, init
             onClose(symbol, exit, "reverse");
             const entry = opp === "long" ? book?.best_ask : book?.best_bid;
             if (entry && entry > 0) {
-              onOpen({ symbol, side: opp, entry, qty: notional / entry, notionalUsd: notional, slPct: sl, tpPct: tp, openedAt: Date.now() });
+              onOpen({ symbol, side: opp, entry, qty: notional / entry, notionalUsd: notional, slPct: sl, tpPct: tp, openedAt: Date.now(), source: "manual", feeBpsPerSide: 0 });
             }
           }}>REVERSE</button>
         </div>
@@ -1202,6 +1712,9 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
   const [panels, setPanels] = useState<PanelsState>(boot.panels);
   const [sizes, setSizes] = useState<Record<string, WinSize>>(boot.sizes);
   const [paper, setPaper] = useState<PaperState>(loadPaper);
+  // Scalp-bot settings: account/risk global, strategy params per symbol.
+  const [botAccount, setBotAccount] = useState<BotAccountSettings>(loadBotAccount);
+  const [botConfigs, setBotConfigs] = useState<Record<string, BotSymbolConfig>>(loadBotConfigs);
   const [addSymbol, setAddSymbol] = useState("");
   const [chartSymbol, setChartSymbol] = useState("");
   const [now, setNow] = useState(() => Date.now());
@@ -1223,6 +1736,22 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
   useEffect(() => {
     try { localStorage.setItem(PANELS_KEY, JSON.stringify(panels)); } catch { /* storage full/blocked */ }
   }, [panels]);
+  useEffect(() => {
+    try { localStorage.setItem(BOT_ACCOUNT_KEY, JSON.stringify(botAccount)); } catch { /* storage full/blocked */ }
+  }, [botAccount]);
+  useEffect(() => {
+    try { localStorage.setItem(BOT_CONFIG_KEY, JSON.stringify(botConfigs)); } catch { /* storage full/blocked */ }
+  }, [botConfigs]);
+
+  const onBotAccountChange = useCallback((patch: Partial<BotAccountSettings>) => {
+    setBotAccount((prev) => sanitizeBotAccount({ ...prev, ...patch }));
+  }, []);
+  const onBotConfigChangeFor = useCallback((sym: string) => (patch: Partial<BotSymbolConfig>) => {
+    setBotConfigs((prev) => ({
+      ...prev,
+      [sym]: sanitizeBotConfig({ ...(prev[sym] ?? FALLBACK_BOT_CONFIG), ...patch }),
+    }));
+  }, []);
 
   // Corner resize commits here; floating panels resize their float box instead.
   const onResize = (id: string, size: WinSize) => {
@@ -1394,11 +1923,19 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
     if (!pos) return prev;
     const dir = pos.side === "long" ? 1 : -1;
     const pnlUsd = dir * (exit - pos.entry) * pos.qty;
+    // Bot trades are fee-netted (entry fee may be maker for bounce limits,
+    // exit is taker in this paper engine); manual trades stay gross.
+    const exitFeeBps = pos.source === "bot" ? (pos.feeBpsPerSide ?? 5) : 0;
+    const entryFeeBps = pos.source === "bot" ? (pos.entryFeeBpsPerSide ?? exitFeeBps) : 0;
+    const feeUsd = ((pos.entry * pos.qty * entryFeeBps) + (exit * pos.qty * exitFeeBps)) / 10_000;
     const trade: PaperTrade = {
       id: `${pos.openedAt}-${symbol}`, symbol, side: pos.side, entry: pos.entry, exit,
       qty: pos.qty, notionalUsd: pos.notionalUsd, pnlUsd,
       pnlPct: pos.notionalUsd > 0 ? (pnlUsd / pos.notionalUsd) * 100 : 0,
       reason, closedAt: Date.now(),
+      source: pos.source === "bot" ? "bot" : "manual",
+      strategy: pos.strategy, feeUsd, pnlNetUsd: pnlUsd - feeUsd,
+      riskAmountUsd: pos.riskAmountUsd,
     };
     const positions = { ...prev.positions };
     delete positions[symbol];
@@ -1422,16 +1959,41 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
       ...prev, pending,
       positions: {
         ...prev.positions,
-        [symbol]: {
+        [symbol]: pend.source === "bot" ? {
           symbol, side: pend.side, entry: pend.price, qty: pend.notionalUsd / pend.price,
           notionalUsd: pend.notionalUsd, slPct: pend.slPct, tpPct: pend.tpPct, openedAt: Date.now(),
+          source: "bot", strategy: pend.strategy,
+          expiresAt: Date.now() + (pend.maxHoldMs ?? 45_000),
+          riskAmountUsd: pend.riskAmountUsd, accountBalanceAtEntry: pend.accountBalanceAtEntry,
+          riskPctAtEntry: pend.riskPctAtEntry, feeBpsPerSide: pend.feeBpsPerSide,
+          entryFeeBpsPerSide: pend.entryFeeBpsPerSide,
+          stopPrice: pend.stopPrice, targetPrice: pend.targetPrice,
+          wallPrice: pend.wallPrice, levelPrice: pend.levelPrice,
+        } : {
+          symbol, side: pend.side, entry: pend.price, qty: pend.notionalUsd / pend.price,
+          notionalUsd: pend.notionalUsd, slPct: pend.slPct, tpPct: pend.tpPct, openedAt: Date.now(),
+          source: "manual", feeBpsPerSide: 0, entryFeeBpsPerSide: 0,
         },
       },
     };
   });
 
   const addable = universe.filter((s) => !windows.includes(s));
-  const realised = paper.log.reduce((a, t) => a + t.pnlUsd, 0);
+  const realised = paper.log.reduce((a, t) => a + tradeNetUsd(t), 0);
+  // Bot aggregates: net of fees, bot-tagged trades only.
+  const botLog = paper.log.filter((t) => t.source === "bot");
+  const botRealisedUsd = botLog.reduce((a, t) => a + tradeNetUsd(t), 0);
+  const utcDayStart = new Date().setUTCHours(0, 0, 0, 0);
+  const botRealisedTodayUsd = botLog
+    .filter((t) => t.closedAt >= utcDayStart)
+    .reduce((a, t) => a + tradeNetUsd(t), 0);
+  const botEffectiveBalanceUsd = effectiveBalanceUsd(botAccount, botRealisedUsd);
+  const botOpenRiskUsd = Object.values(paper.positions)
+    .filter((p) => p.source === "bot")
+    .reduce((a, p) => a + (p.riskAmountUsd ?? 0), 0);
+  const botWinRatePct = botLog.length
+    ? (botLog.filter((t) => tradeNetUsd(t) > 0).length / botLog.length) * 100
+    : null;
   const openCount = Object.keys(paper.positions).length;
   const floatIds = Object.keys(panels.floating);
   const dockedIds = panels.order.filter((id) => !panels.floating[id]);
@@ -1478,6 +2040,13 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
         initialSize={sizes[id]}
         floating={floating}
         expanded={!!expandedPanels[id]}
+        botConfig={botConfigs[sym] ?? FALLBACK_BOT_CONFIG}
+        botAccount={botAccount}
+        botEffectiveBalanceUsd={botEffectiveBalanceUsd}
+        botRealisedTodayUsd={botRealisedTodayUsd}
+        botOpenRiskUsd={botOpenRiskUsd}
+        onBotConfigChange={onBotConfigChangeFor(sym)}
+        onBotAccountChange={onBotAccountChange}
         onRemove={removeWindow}
         onOpen={onOpen}
         onClose={onClose}
@@ -1550,6 +2119,7 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
         </button>
         <span className="caption">
           Binance USDM · paper {openCount} open · realised ${realised.toFixed(2)} · {dockedIds.length} docked · {floatIds.length} floating
+          {botLog.length > 0 && ` · bot ${botLog.length} trades net $${botRealisedUsd.toFixed(2)}${botWinRatePct != null ? ` (${botWinRatePct.toFixed(0)}% win)` : ""}`}
         </span>
         <span className="caption" title="Drag the ⠿ grip to reorder docked panels; Float/Dock button toggles floating; drag a floating panel onto the grid to dock, or to a float-layer edge to snap">
           drag ⠿ to reorder · Float/Dock or drag to grid/edges
@@ -1575,7 +2145,7 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
       <div className="term-log">
         <div className="term-log-head">
           <span className="term-menu-title">Paper trade log</span>
-          <span className="caption">stored locally · no exchange orders</span>
+          <span className="caption">stored locally · no exchange orders{botLog.length > 0 ? ` · bot PnL is net of fees` : ""}</span>
           <span style={{ flex: 1 }} />
           {paper.log.length > 0 && (
             <button type="button" className="term-menubtn" onClick={() => setPaper((p) => ({ ...p, log: [] }))}>Clear log</button>
@@ -1584,22 +2154,27 @@ export default function Terminal({ symbols }: { symbols?: string[] }) {
         {paper.log.length ? (
           <div className="tbl-wrap">
             <table className="tbl">
-              <thead><tr><th>Closed</th><th>Symbol</th><th>Side</th><th className="r">Entry</th><th className="r">Exit</th><th className="r">Qty</th><th className="r">PnL</th><th className="r">Reason</th></tr></thead>
+              <thead><tr><th>Closed</th><th>Symbol</th><th>Side</th><th>Src</th><th className="r">Entry</th><th className="r">Exit</th><th className="r">Qty</th><th className="r">PnL (net)</th><th className="r">Reason</th></tr></thead>
               <tbody>
-                {paper.log.map((t) => (
+                {paper.log.map((t) => {
+                  const net = tradeNetUsd(t);
+                  const netPct = t.notionalUsd > 0 ? (net / t.notionalUsd) * 100 : 0;
+                  return (
                   <tr key={t.id}>
                     <td className="mono muted">{fmtClock(t.closedAt)}</td>
                     <td className="mono">{t.symbol}</td>
                     <td><span className={`chip ${t.side === "long" ? "chip-long" : "chip-short"}`}>{t.side}</span></td>
+                    <td><span className="chip" title={t.source === "bot" ? `bot · ${t.strategy ?? BOT_STRATEGY}${t.feeUsd ? ` · fees $${t.feeUsd.toFixed(2)}` : ""}` : "manual"}>{t.source === "bot" ? "bot" : "man"}</span></td>
                     <td className="r mono">{fmtPrice(t.entry)}</td>
                     <td className="r mono">{fmtPrice(t.exit)}</td>
                     <td className="r mono">{fmtNum(t.qty, 4)}</td>
-                    <td className="r mono" style={{ color: t.pnlUsd >= 0 ? "var(--up)" : "var(--down)" }}>
-                      ${t.pnlUsd.toFixed(2)} ({t.pnlPct.toFixed(2)}%)
+                    <td className="r mono" style={{ color: net >= 0 ? "var(--up)" : "var(--down)" }}>
+                      ${net.toFixed(2)} ({netPct.toFixed(2)}%)
                     </td>
                     <td className="r"><span className="chip">{t.reason}</span></td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

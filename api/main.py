@@ -55,6 +55,7 @@ app.add_middleware(
 _live_cache: dict[str, tuple[float, list[dict]]] = {}
 _orderbook_cache: dict[tuple, tuple[float, dict]] = {}
 _klines_cache: dict[tuple, tuple[float, dict]] = {}
+_replay_cache: dict[tuple, tuple[float, dict]] = {}
 _liquidity_cache: dict[tuple, tuple[float, dict]] = {}
 
 
@@ -340,6 +341,65 @@ def klines(symbol: str | None = None, interval: str = "15m",
         raise HTTPException(502, f"klines fetch failed for {sym} {interval}: {e}")
     payload = {"symbol": sym, "interval": interval, "klines": rows}
     _klines_cache[key] = (now, payload)
+    return payload
+
+
+_REPLAY_INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
+                       "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000,
+                       "4h": 14_400_000, "1d": 86_400_000, "1w": 604_800_000}
+
+
+@app.get("/api/replay/klines")
+def replay_klines(symbol: str | None = None, interval: str = "15m",
+                  start_ms: int = Query(..., ge=0), end_ms: int = Query(..., gt=0),
+                  max_bars: int = Query(10000, ge=10, le=20000)):
+    """Historical candles for the FX Replay-style workspace: an arbitrary
+    [start_ms, end_ms] window paginated through Binance (CCXT `since`,
+    1,000 bars per chunk), falling back to the stored 15m klines when the
+    live fetch fails. Cached 60s. `truncated` flags windows cut by max_bars."""
+    sym = symbol or CFG.symbols[0]
+    _validate_symbol(sym)
+    if interval not in _REPLAY_INTERVAL_MS:
+        raise HTTPException(422, f"unknown interval {interval!r}; valid: {sorted(_REPLAY_INTERVAL_MS)}")
+    if end_ms <= start_ms:
+        raise HTTPException(422, "end_ms must be after start_ms")
+    key = (sym, interval, start_ms, end_ms, max_bars)
+    now = time.time()
+    hit = _replay_cache.get(key)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    step = _REPLAY_INTERVAL_MS[interval]
+    rows_by_ts: dict[int, dict] = {}
+    source = "binance"
+    try:
+        cursor = start_ms
+        while cursor < end_ms and len(rows_by_ts) < max_bars:
+            chunk = BINANCE.klines(sym, interval=interval, limit=1000,
+                                   start_ms=cursor, end_ms=end_ms)
+            if not chunk:
+                break
+            for r in chunk:
+                if start_ms <= r["ts_ms"] <= end_ms:
+                    rows_by_ts[r["ts_ms"]] = r
+            last = chunk[-1]["ts_ms"]
+            if last >= end_ms:
+                break
+            cursor = last + step
+    except Exception:  # noqa: BLE001 - fall back to stored history below
+        rows_by_ts = {}
+        source = "stored"
+    if not rows_by_ts:
+        source = "stored"
+        for r in STORE.klines(sym, interval, limit=20000):
+            if start_ms <= r["ts_ms"] <= end_ms:
+                rows_by_ts[r["ts_ms"]] = r
+    if not rows_by_ts:
+        raise HTTPException(404, f"no candle data for {sym} {interval} in the requested window")
+    rows = [rows_by_ts[t] for t in sorted(rows_by_ts)][:max_bars]
+    payload = {"symbol": sym, "interval": interval, "klines": rows, "source": source,
+               "count": len(rows), "from_ts": rows[0]["ts_ms"], "to_ts": rows[-1]["ts_ms"],
+               "truncated": len(rows) >= max_bars and rows[-1]["ts_ms"] < end_ms}
+    _replay_cache[key] = (now, payload)
     return payload
 
 

@@ -21,7 +21,7 @@ const NAV: Array<{ id: View; label: string; icon: (p: { size?: number }) => Reac
   { id: "planner", label: "Trade Planner", icon: CrosshairIcon, hint: "Entry, stop, targets, size" },
   { id: "terminal", label: "Terminal", icon: TerminalIcon, hint: "cScalp-style multi-window DOM + tape, paper trading" },
   { id: "heatmap", label: "Liquidity Heatmap", icon: HeatIcon, hint: "CoinGlass-style estimated liquidation heat + pools" },
-  { id: "backtest", label: "Backtest", icon: HistoryIcon, hint: "Causal backtest of the fade/sweep strategy over stored history" },
+  { id: "backtest", label: "Backtest", icon: HistoryIcon, hint: "FX Replay-style manual replay trading" },
   { id: "signals", label: "Signal Log", icon: ActivityIcon, hint: "Paper-validation record" },
 ];
 
